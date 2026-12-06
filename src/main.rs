@@ -365,6 +365,9 @@ fn main() {
         eprintln!("解析谱面失败：{chart_path}（{e}）");
         std::process::exit(1);
     });
+    let format_version = chart.format_version;
+    // formatVersion=2 编辑器谱面：先把缓动事件采样为线性事件、修正 Hold 头速度
+    render_chart::adapt_format_v2(&mut chart);
     // 加载音符：按各判定线速度事件重算所有音符的 floorPosition
     render_chart::load_notes(&mut chart);
     let note_count: usize = chart
@@ -375,7 +378,7 @@ fn main() {
     println!(
         "谱面: {} | formatVersion={}, offset={}, 判定线={}, 音符={}, 遮罩区域={}",
         chart_path,
-        chart.format_version,
+        format_version,
         chart.offset,
         chart.judge_line_list.len(),
         note_count,

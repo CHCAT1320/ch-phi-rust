@@ -6,7 +6,7 @@
 //! - 块是单位 quad：`localPosition` 为矩形中心，`localScale` 为矩形宽高；
 //! - 百分比坐标 `P`：`0` 为左下角、`1` 为右上角；
 //! - 每帧顺序：Scale → Rotation → Movement；
-//! - 缓动为 15 张表，`3/6/9/13` 恒 0、`14` 恒 1、`12` 分段。
+//! - 缓动为 15 张表：`13` 恒 0、`14` 恒 1；`3/6/9/12` 采用社区对称 in-out（非 APK 复合表）。
 
 use std::sync::OnceLock;
 
@@ -139,11 +139,15 @@ fn safe_div(numerator: f32, denominator: f32) -> f32 {
 }
 
 /// `FindCurrentEventIndex<T>`（VA `0x1F9A2DC`）：返回最后一个 `time <= now` 的事件，
-/// 索引范围 `[-1, Count-2]`（`-1` = 早于首事件；`Count-2` = 最后一个事件对）。
+/// 索引范围 `[-1, Count-1]`（`-1` = 早于首事件；`Count-1` = 已越过末事件）。
 ///
 /// - `now` 语义为 `progressControl.nowTime`（本帧固定值，C# 在循环体内重读同一帧值，等价）；
 /// - 时间戳重复时**选最靠后的那个**（用 `t > now` 严格大于，相等则继续前进）；
 /// - 从头线性扫描，无二分。
+///
+/// 终止条件是 `i + 1 >= Count`（不是 `i + 2`）：循环体只读取 `events[i+1]`，因此检查完最后一个
+/// 事件后即返回 `Count-1`。若误用 `i + 2` 会永远跳过末事件，使「末事件作为 cur」的守卫
+/// （`index >= Count-1`）失效——表现为末段缓动为 `easeType 13` 时停在 `cur` 而非末事件值。
 fn find_current<T>(events: &[T], now: f32, time: impl Fn(&T) -> f32) -> i32 {
     if events.is_empty() {
         return -1;
@@ -155,7 +159,7 @@ fn find_current<T>(events: &[T], now: f32, time: impl Fn(&T) -> f32) -> i32 {
             return i;
         }
         i += 1;
-        if (i as usize) + 2 >= events.len() {
+        if (i as usize) + 1 >= events.len() {
             return i;
         }
     }
@@ -264,7 +268,7 @@ fn ease_tables() -> &'static [[f32; 101]; 15] {
 ///
 /// `ease_type` 越界：原版两个入口都先 `EaseInfos.Count > type`，越界直接抛
 /// `IndexOutOfRangeException`。此处 clamp 到 `[0,14]` 以避免 panic（安全偏离，谱面正常值均在内）。
-fn ease(ease_type: i32, progress: f32) -> f32 {
+pub(crate) fn ease(ease_type: i32, progress: f32) -> f32 {
     let tables = ease_tables();
     let table = &tables[ease_type.clamp(0, 14) as usize];
     if progress.is_nan() {
@@ -419,12 +423,12 @@ fn update_movement(
 
 /// 插值移动事件目标位置（像素）。
 ///
-/// 对齐 `decompiled.cs` 的 `InterpolateMoveEvent`：`index >= Count-1` 时直接返回
-/// `AnchorToWorld(ev[index].endPosition)`；否则用 `easeTypeX`/`easeTypeY` 分别求双轴进度，
-/// 插值 `endPosition` 后转世界坐标。
+/// 对齐 `decompiled.cs` 的 `InterpolateMoveEvent`：`index >= Count-1`（当前事件即末事件）时
+/// 直接返回 `AnchorToWorld(ev[index].endPosition)`；否则用 `easeTypeX`/`easeTypeY` 分别求双轴
+/// 进度，插值 `endPosition` 后转世界坐标。
 ///
-/// `behavior.md` §2.3：正常路径下 `index` 最大为 `Count-2`，`next` 始终存在；时间越过最后一个
-/// 事件后进度 `p > 1` 由 `Clamp01` 收敛到 `1`，输出恰好等于 `events[Count-1]`——不是跳过插值。
+/// 注意 `find_current` 在越过末事件后返回 `Count-1`（不是 `Count-2`），因此这里会走上面的
+/// 直接取值分支；否则末段缓动为 `easeType 13` 时会停在 `cur` 而丢掉末事件。
 fn interpolate_move(
     ev: &[BlockMoveEvent],
     index: usize,
@@ -498,3 +502,4 @@ mod ease_tests {
         }
     }
 }
+

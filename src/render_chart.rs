@@ -116,6 +116,352 @@ impl TimeEvent for DisappearEvent {
     }
 }
 
+/// `formatVersion = 2` 编辑器谱面事件的缓动字段。
+///
+/// 该格式（Re:PhiEdit / PhigrosPlayer 系导出）的判定线事件在官谱 v3 的
+/// `startTime` / `start` / `end` 之外，还带 `easeType` / `easeType2` / `useEndNode`：
+/// 区间内按缓动曲线取值，`useEndNode` 决定区间终点取本事件的 `end` 还是下一事件的 `start`。
+trait V2Event {
+    fn ev_start_time(&self) -> f32;
+    fn ev_start(&self) -> f32;
+    fn ev_end(&self) -> f32;
+    fn ev_start2(&self) -> f32;
+    fn ev_end2(&self) -> f32;
+    fn ev_ease_type(&self) -> i32;
+    fn ev_ease_type2(&self) -> i32;
+    fn ev_use_end_node(&self) -> bool;
+}
+
+impl V2Event for MoveEvent {
+    fn ev_start_time(&self) -> f32 {
+        self.start_time
+    }
+    fn ev_start(&self) -> f32 {
+        self.start
+    }
+    fn ev_end(&self) -> f32 {
+        self.end
+    }
+    fn ev_start2(&self) -> f32 {
+        self.start2
+    }
+    fn ev_end2(&self) -> f32 {
+        self.end2
+    }
+    fn ev_ease_type(&self) -> i32 {
+        self.ease_type
+    }
+    fn ev_ease_type2(&self) -> i32 {
+        self.ease_type2
+    }
+    fn ev_use_end_node(&self) -> bool {
+        self.use_end_node.unwrap_or(false)
+    }
+}
+
+impl V2Event for RotateEvent {
+    fn ev_start_time(&self) -> f32 {
+        self.start_time
+    }
+    fn ev_start(&self) -> f32 {
+        self.start
+    }
+    fn ev_end(&self) -> f32 {
+        self.end
+    }
+    fn ev_start2(&self) -> f32 {
+        0.0
+    }
+    fn ev_end2(&self) -> f32 {
+        0.0
+    }
+    fn ev_ease_type(&self) -> i32 {
+        self.ease_type
+    }
+    fn ev_ease_type2(&self) -> i32 {
+        0
+    }
+    fn ev_use_end_node(&self) -> bool {
+        self.use_end_node.unwrap_or(false)
+    }
+}
+
+impl V2Event for DisappearEvent {
+    fn ev_start_time(&self) -> f32 {
+        self.start_time
+    }
+    fn ev_start(&self) -> f32 {
+        self.start
+    }
+    fn ev_end(&self) -> f32 {
+        self.end
+    }
+    fn ev_start2(&self) -> f32 {
+        0.0
+    }
+    fn ev_end2(&self) -> f32 {
+        0.0
+    }
+    fn ev_ease_type(&self) -> i32 {
+        self.ease_type
+    }
+    fn ev_ease_type2(&self) -> i32 {
+        0
+    }
+    fn ev_use_end_node(&self) -> bool {
+        self.use_end_node.unwrap_or(false)
+    }
+}
+
+/// 采样后的线性事件（与官谱 v3 事件同构）。
+#[derive(Clone, Copy)]
+struct CompatEvent {
+    start_time: f32,
+    end_time: f32,
+    start: f32,
+    end: f32,
+    start2: f32,
+    end2: f32,
+}
+
+impl From<CompatEvent> for MoveEvent {
+    fn from(e: CompatEvent) -> Self {
+        Self {
+            start_time: e.start_time,
+            end_time: e.end_time,
+            start: e.start,
+            end: e.end,
+            start2: e.start2,
+            end2: e.end2,
+            ease_type: 0,
+            ease_type2: 0,
+            use_end_node: None,
+        }
+    }
+}
+
+/// 缓动取值：区间外分别钳到起止值（对应 `GetEaseProgress`）。
+fn get_ease_progress(ease_type: i32, progress: f32) -> f32 {
+    if progress < 0.0 {
+        0.0
+    } else if progress > 1.0 {
+        1.0
+    } else {
+        crate::render_block::ease(ease_type, progress)
+    }
+}
+
+/// 把带缓动的 v2 事件列表采样为线性事件列表（与 `SaveAsNewFormat` 的
+/// `ToCompatibilityEvents` 语义一致）。
+///
+/// 每个原始事件覆盖 `[startTime, next.startTime)`：终点值由 `useEndNode` 决定
+/// （本事件 `end` 或下一事件 `start`），并按 `easeType` / `easeType2` 采样。
+fn to_compat_events<T: V2Event>(events: &[T], is_move: bool) -> Vec<CompatEvent> {
+    let (init, init2) = if is_move { (0.5, 0.5) } else { (0.0, 0.0) };
+    let mut result = vec![CompatEvent {
+        start_time: -999999.0,
+        end_time: 1e9,
+        start: init,
+        end: init,
+        start2: init2,
+        end2: init2,
+    }];
+
+    for (k, thise) in events.iter().enumerate() {
+        let uen = thise.ev_use_end_node();
+
+        if k == 0 {
+            let s = thise.ev_start();
+            result[0].start = s;
+            result[0].end = s;
+            result[0].end_time = thise.ev_start_time();
+            if is_move {
+                let s2 = thise.ev_start2();
+                result[0].start2 = s2;
+                result[0].end2 = s2;
+            }
+        }
+
+        if k + 1 < events.len() {
+            let nexte = &events[k + 1];
+            let next_start_time = nexte.ev_start_time();
+            let this_start_time = thise.ev_start_time();
+
+            if thise.ev_ease_type() == 0 && (!is_move || thise.ev_ease_type2() == 0) {
+                result.push(CompatEvent {
+                    start_time: this_start_time,
+                    end_time: next_start_time,
+                    start: thise.ev_start(),
+                    end: if uen { thise.ev_end() } else { nexte.ev_start() },
+                    start2: if is_move { thise.ev_start2() } else { 0.0 },
+                    end2: if is_move {
+                        if uen { thise.ev_end2() } else { nexte.ev_start2() }
+                    } else {
+                        0.0
+                    },
+                });
+            } else {
+                let target = if uen { thise.ev_end() } else { nexte.ev_start() };
+                let target2 = if uen { thise.ev_end2() } else { nexte.ev_start2() };
+                let dt = next_start_time - this_start_time;
+                let mut num2 = 0.0f32;
+                let mut last_sample_idx = None;
+
+                while num2 + this_start_time < next_start_time {
+                    let progress = if dt != 0.0 { num2 / dt } else { 0.0 };
+                    let ce = CompatEvent {
+                        start_time: num2 + this_start_time,
+                        start: get_ease_progress(thise.ev_ease_type(), progress)
+                            * (target - thise.ev_start())
+                            + thise.ev_start(),
+                        end: target,
+                        end2: if is_move { target2 } else { 0.0 },
+                        start2: if is_move {
+                            get_ease_progress(thise.ev_ease_type2(), progress)
+                                * (target2 - thise.ev_start2())
+                                + thise.ev_start2()
+                        } else {
+                            0.0
+                        },
+                        end_time: next_start_time,
+                    };
+
+                    // 新采样点接管上一段的终点，使相邻采样段首尾相接。
+                    if ce.start_time != this_start_time {
+                        if let Some(prev) = result.last_mut() {
+                            prev.end_time = ce.start_time;
+                            prev.end = ce.start;
+                            if is_move {
+                                prev.end2 = ce.start2;
+                            }
+                        }
+                    }
+
+                    result.push(ce);
+                    last_sample_idx = Some(result.len() - 1);
+
+                    if dt >= 512.0 {
+                        num2 += 16.0;
+                    } else if dt >= 256.0 {
+                        num2 += 8.0;
+                    } else if dt >= 128.0 {
+                        num2 += 4.0;
+                    } else {
+                        num2 += 1.0;
+                    }
+                }
+
+                // 最后一个采样点若未到达区间终点，则保持采样值直到下一事件，
+                // 让跳变发生在 `next_start_time` 处（与 `SaveAsNewFormat` 的修复点一致）。
+                if let Some(idx) = last_sample_idx {
+                    let last = &mut result[idx];
+                    if last.start != target {
+                        last.end = last.start;
+                    }
+                    if is_move && last.start2 != target2 {
+                        last.end2 = last.start2;
+                    }
+                }
+            }
+        } else {
+            result.push(CompatEvent {
+                start_time: thise.ev_start_time(),
+                end_time: 1e9,
+                start: thise.ev_start(),
+                end: thise.ev_start(),
+                start2: if is_move { thise.ev_start2() } else { 0.0 },
+                end2: if is_move { thise.ev_start2() } else { 0.0 },
+            });
+        }
+    }
+
+    if !is_move {
+        for e in &mut result {
+            e.start2 = 0.0;
+            e.end2 = 0.0;
+        }
+    }
+
+    result
+}
+
+/// 将 `formatVersion = 2` 编辑器谱面适配为内部使用的 v3 归一化线性事件。
+///
+/// 该格式与官谱 v3 的差异：事件带 `easeType` / `useEndNode`（需采样成线性事件）、
+/// Hold 头部速度存放在 `headSpeed`；移动坐标则与 v3 相同为归一化坐标。
+/// 适配后把 `formatVersion` 置为 3，下游渲染无需再区分版本。
+///
+/// 通过 `useEndNode` / `headSpeed` 是否存在识别编辑器 v2；官谱 v2（非 1/3 版本的
+/// 中心原点、0.1H 坐标）不带这些字段，保持原有处理方式。
+pub fn adapt_format_v2(chart: &mut Chart) {
+    if chart.format_version != 2 {
+        return;
+    }
+
+    let is_editor_v2 = chart.judge_line_list.iter().any(|line| {
+        line.judge_line_move_events
+            .iter()
+            .any(|e| e.use_end_node.is_some())
+            || line
+                .judge_line_rotate_events
+                .iter()
+                .any(|e| e.use_end_node.is_some())
+            || line
+                .judge_line_disappear_events
+                .iter()
+                .any(|e| e.use_end_node.is_some())
+            || line
+                .notes_above
+                .iter()
+                .chain(line.notes_below.iter())
+                .any(|n| n.head_speed.is_some())
+    });
+    if !is_editor_v2 {
+        return;
+    }
+
+    for line in &mut chart.judge_line_list {
+        let moves = to_compat_events(&line.judge_line_move_events, true);
+        line.judge_line_move_events = moves.into_iter().map(MoveEvent::from).collect();
+
+        let rotates = to_compat_events(&line.judge_line_rotate_events, false);
+        line.judge_line_rotate_events = rotates
+            .into_iter()
+            .map(|e| RotateEvent {
+                start_time: e.start_time,
+                end_time: e.end_time,
+                start: e.start,
+                end: e.end,
+                ease_type: 0,
+                use_end_node: None,
+            })
+            .collect();
+
+        let disappears = to_compat_events(&line.judge_line_disappear_events, false);
+        line.judge_line_disappear_events = disappears
+            .into_iter()
+            .map(|e| DisappearEvent {
+                start_time: e.start_time,
+                end_time: e.end_time,
+                start: e.start,
+                end: e.end,
+                ease_type: 0,
+                use_end_node: None,
+            })
+            .collect();
+
+        for note in line.notes_above.iter_mut().chain(line.notes_below.iter_mut()) {
+            if note.note_type == 3 {
+                if let Some(head_speed) = note.head_speed {
+                    note.speed = head_speed;
+                }
+            }
+        }
+    }
+
+    chart.format_version = 3;
+}
+
 /// 按当前音乐时间（秒）绘制判定线、音符与打击特效。
 ///
 /// `time` 为音乐播放时间（秒），内部用 `chart.offset` 校正为谱面时间。
@@ -938,3 +1284,4 @@ pub fn load_notes(chart: &mut Chart) {
         }
     }
 }
+

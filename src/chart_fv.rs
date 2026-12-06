@@ -56,6 +56,9 @@ pub struct Note {
     pub speed: f32,
     /// 下落位置。
     pub floor_position: f32,
+    /// Hold 头部速度倍率（`formatVersion=2` 编辑器格式；官谱 v3 无此字段）。
+    #[serde(default)]
+    pub head_speed: Option<f32>,
 }
 
 /// 速度事件。
@@ -88,6 +91,18 @@ pub struct MoveEvent {
     /// 终点 y（`formatVersion=3`；v1 无此字段）。
     #[serde(default)]
     pub end2: f32,
+    /// x 轴缓动类型（`formatVersion=2` 编辑器格式；官谱 v3 无此字段）。
+    #[serde(default)]
+    pub ease_type: i32,
+    /// y 轴缓动类型（`formatVersion=2` 编辑器格式）。
+    #[serde(default)]
+    pub ease_type2: i32,
+    /// 区间终点是否取本事件的 `end`（`formatVersion=2` 编辑器格式）。
+    ///
+    /// 用 `Option` 区分字段是否存在：存在即说明是编辑器 v2（坐标与 v3 同为
+    /// 归一化坐标，但事件带缓动），需要先采样为线性事件。
+    #[serde(default)]
+    pub use_end_node: Option<bool>,
 }
 
 /// 判定线旋转事件。
@@ -102,6 +117,12 @@ pub struct RotateEvent {
     pub start: f32,
     /// 结束角度（度，逆时针）。
     pub end: f32,
+    /// 缓动类型（`formatVersion=2` 编辑器格式；官谱 v3 无此字段）。
+    #[serde(default)]
+    pub ease_type: i32,
+    /// 区间终点是否取本事件的 `end`（`formatVersion=2` 编辑器格式）。
+    #[serde(default)]
+    pub use_end_node: Option<bool>,
 }
 
 /// 判定线消失（透明度）事件。
@@ -116,6 +137,12 @@ pub struct DisappearEvent {
     pub start: f32,
     /// 结束透明度。
     pub end: f32,
+    /// 缓动类型（`formatVersion=2` 编辑器格式；官谱 v3 无此字段）。
+    #[serde(default)]
+    pub ease_type: i32,
+    /// 区间终点是否取本事件的 `end`（`formatVersion=2` 编辑器格式）。
+    #[serde(default)]
+    pub use_end_node: Option<bool>,
 }
 
 /// 二维坐标点。
