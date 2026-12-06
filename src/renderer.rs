@@ -1795,8 +1795,9 @@ impl Renderer {
         self.stat_submit_ms += (t3 - t2b).as_secs_f64() * 1000.0;
     }
 
-    /// 读取第 `slot` 个回读缓冲的结果（等待其对应提交完成），写入 `out`（紧密排列的 BGRA 像素）。
-    /// `out` 由调用方复用/持有，便于交给后台线程写管道。
+    /// 读取第 `slot` 个回读缓冲的结果（等待其对应提交完成），**整块**写入 `out`。
+    /// `out` 保留 `copy_texture_to_buffer` 的 256 字节行填充（每行 `padded/4` 像素），
+    /// 交给 ffmpeg 用 `crop` 裁回原宽：避免逐行剥离 padding 的 CPU 拷贝。
     pub fn read_export_into(&mut self, slot: usize, out: &mut Vec<u8>) {
         let buffer = self.export_buffers[slot].as_ref().unwrap();
         let slice = buffer.slice(..);
@@ -1808,23 +1809,16 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None });
         let _ = rx.recv();
         let t1 = Instant::now();
-        let (w, h) = (self.export_size[0] as usize, self.export_size[1] as usize);
+        let h = self.export_size[1] as usize;
         let padded = self.export_padded_bytes_per_row as usize;
-        let len = w * h * 4;
+        let len = padded * h;
         if out.len() != len {
             out.resize(len, 0);
         }
         {
             let data = slice.get_mapped_range().unwrap();
-            if padded == w * 4 {
-                // 行距无填充时可整块拷贝。
-                out.copy_from_slice(&data[..len]);
-            } else {
-                for row in 0..h {
-                    out[row * w * 4..(row + 1) * w * 4]
-                        .copy_from_slice(&data[row * padded..row * padded + w * 4]);
-                }
-            }
+            // 整块拷贝（含每行尾部的 padding），单次 memcpy 而非 h 次小拷贝。
+            out.copy_from_slice(&data[..len]);
         }
         buffer.unmap();
         let t2 = Instant::now();

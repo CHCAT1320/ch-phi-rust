@@ -452,12 +452,18 @@ fn encoder_works(ffmpeg: &Path, enc_args: &[&str]) -> bool {
 
 /// 启动 ffmpeg：stdin = 原始 BGRA 帧，音频 = 音乐文件 + 打击音轨，`amix` 混合后编码。
 fn spawn_ffmpeg(ffmpeg: &Path, enc_args: &[String], music: &str, sfx_wav: &Path, out: &str, fps: u32, w: u32, h: u32, dur: f32) -> (Child, ChildStdin) {
+    // 回读缓冲每行按 256 字节对齐，实际宽度会大于 w；用 crop 裁回 w（x=0，丢弃行尾 padding），
+    // 可见像素与原来逐行剥离完全一致，但省掉主线程的逐行拷贝。
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded = ((w * 4 + align - 1) / align) * align;
+    let padded_w = padded / 4;
+    let crop = if padded_w != w { format!("crop={w}:{h}:0:0,") } else { String::new() };
     let filter = format!(
-        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2[v];[1:a][2:a]amix=inputs=2:duration=first:normalize=0[a]"
+        "[0:v]{crop}scale=trunc(iw/2)*2:trunc(ih/2)*2[v];[1:a][2:a]amix=inputs=2:duration=first:normalize=0[a]"
     );
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "warning"])
-        .args(["-f", "rawvideo", "-pixel_format", "bgra", "-video_size", &format!("{w}x{h}"), "-framerate", &fps.to_string(), "-i", "pipe:0"])
+        .args(["-f", "rawvideo", "-pixel_format", "bgra", "-video_size", &format!("{padded_w}x{h}"), "-framerate", &fps.to_string(), "-i", "pipe:0"])
         .arg("-i").arg(music)
         .arg("-i").arg(sfx_wav)
         .args(["-filter_complex", &filter])
