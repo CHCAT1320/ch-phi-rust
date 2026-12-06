@@ -481,10 +481,7 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
     // 水印：最上层（在块之上，不受块影响）
     runtime.draw_watermark(renderer);
 
-    // 同一时刻存在多个音符时使用 HL 高亮贴图
-    let hl_times = highlight_times(chart);
-
-    for line in &chart.judge_line_list {
+    for (line_index, line) in chart.judge_line_list.iter().enumerate() {
         // 谱面时间（秒）换算到该判定线的时间单位 T（每线只算一次）
         let time_t = chart_time * line.bpm * T_PER_SECOND;
         let (center, angle) = line_pose(chart, line, time_t, w, h);
@@ -510,14 +507,13 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
 
         // 音符：平移到判定线中心、旋转到判定线角度后，按线局部坐标绘制。
         if !line.notes_above.is_empty() || !line.notes_below.is_empty() {
-            let fp = LineFloorPosition::new(&line.speed_events, line.bpm);
-            let line_fp = fp.fp(time_t);
+            let line_fp = runtime.line_fp[line_index].fp(time_t);
             renderer.save();
             renderer.translate(center[0], center[1]);
             renderer.rotate(angle);
             for (side, notes) in [(1.0f32, &line.notes_above), (-1.0f32, &line.notes_below)] {
                 for note in notes {
-                    let highlight = hl_times.contains(&note.time.to_bits());
+                    let highlight = note.highlight;
                     if note.note_type == 3 {
                         draw_hold(renderer, note, side, time_t, line_fp, w, h, note_width, highlight, line.bpm);
                     } else {
@@ -632,6 +628,8 @@ pub struct ChartRuntime {
     score: f64,
     /// 音乐总时长（秒），用于进度条。
     music_len: f32,
+    /// 各判定线预积分后的 `floorPosition` 采样器（与 `judge_line_list` 一一对应）。
+    line_fp: Vec<LineFloorPosition>,
 }
 
 impl ChartRuntime {
@@ -682,6 +680,12 @@ impl ChartRuntime {
         }
         events.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
         holds.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        // 预积分各判定线的速度事件，渲染时只需采样，避免每帧重建。
+        let line_fp = chart
+            .judge_line_list
+            .iter()
+            .map(|line| LineFloorPosition::new(&line.speed_events, line.bpm))
+            .collect();
         Self {
             events,
             cursor: 0,
@@ -696,6 +700,7 @@ impl ChartRuntime {
             combo: 0,
             score: 0.0,
             music_len,
+            line_fp,
         }
     }
 
@@ -1131,22 +1136,6 @@ fn draw_hold(
     }
 }
 
-/// 收集「出现次数 > 1」的音符判定时间（按位表示，避免浮点相等误差），
-/// 用于判定该时刻的音符是否应使用 HL 高亮贴图。
-fn highlight_times(chart: &Chart) -> std::collections::HashSet<u32> {
-    let mut count: HashMap<u32, u32> = HashMap::new();
-    for line in &chart.judge_line_list {
-        for note in line.notes_above.iter().chain(line.notes_below.iter()) {
-            *count.entry(note.time.to_bits()).or_insert(0) += 1;
-        }
-    }
-    count
-        .into_iter()
-        .filter(|&(_, c)| c > 1)
-        .map(|(t, _)| t)
-        .collect()
-}
-
 /// `formatVersion` 移动事件坐标解包（docs.lchzh.net）。
 ///
 /// - `1`：`start/end = 1000x+y`，左下原点，右上 `(880,520)`；
@@ -1211,18 +1200,19 @@ fn lerp(a: f32, b: f32, f: f32) -> f32 {
 ///
 /// 其中 `1.875 / B` 即 1 T 对应的秒数。该值与谱面音符的 `floorPosition` 同为 Y 单位，
 /// 可直接用于 `currentFloorPosition = pN - PJ(t)`。
-pub struct LineFloorPosition<'a> {
-    /// 速度事件（须按 `startTime` 升序，首事件 `startTime = 0`，事件首尾相接）。
-    speed_events: &'a [SpeedEvent],
+pub struct LineFloorPosition {
+    /// 速度事件（按 `startTime` 升序，首事件 `startTime = 0`，事件首尾相接）。
+    /// 拷贝一份以便缓存到 [`ChartRuntime`]，避免每帧重建。
+    speed_events: Vec<SpeedEvent>,
     /// 各事件 `startTime` 处的 `floorPosition` `pk`，与 `speed_events` 一一对应。
     start_floor: Vec<f32>,
     /// `1.875 / BPM`：把单位 T 的时间换算为秒。
     scale: f32,
 }
 
-impl<'a> LineFloorPosition<'a> {
+impl LineFloorPosition {
     /// 按判定线 BPM 预积分速度事件，之后用 [`Self::fp`] 采样任意时刻的 `floorPosition`。
-    pub fn new(speed_events: &'a [SpeedEvent], bpm: f32) -> Self {
+    pub fn new(speed_events: &[SpeedEvent], bpm: f32) -> Self {
         let scale = if bpm.abs() > f32::EPSILON {
             1.875 / bpm
         } else {
@@ -1238,7 +1228,7 @@ impl<'a> LineFloorPosition<'a> {
             start_floor.push(p);
         }
         Self {
-            speed_events,
+            speed_events: speed_events.to_vec(),
             start_floor,
             scale,
         }
@@ -1281,6 +1271,19 @@ pub fn load_notes(chart: &mut Chart) {
         for (note, value) in line.notes_below.iter_mut().zip(below) {
             note.floor_position = value;
             // println!("note.floor_position: {}", note.floor_position);
+        }
+    }
+
+    // 预计算 HL 高亮：同一判定时刻（按位比较，避免浮点误差）出现多个音符时使用 HL 贴图。
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for line in &chart.judge_line_list {
+        for note in line.notes_above.iter().chain(line.notes_below.iter()) {
+            *counts.entry(note.time.to_bits()).or_insert(0) += 1;
+        }
+    }
+    for line in &mut chart.judge_line_list {
+        for note in line.notes_above.iter_mut().chain(line.notes_below.iter_mut()) {
+            note.highlight = counts.get(&note.time.to_bits()).copied().unwrap_or(0) > 1;
         }
     }
 }

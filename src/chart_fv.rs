@@ -59,6 +59,10 @@ pub struct Note {
     /// Hold 头部速度倍率（`formatVersion=2` 编辑器格式；官谱 v3 无此字段）。
     #[serde(default)]
     pub head_speed: Option<f32>,
+    /// 是否与其他音符共享同一判定时刻（决定使用 HL 高亮贴图）。
+    /// 由 [`crate::render_chart::load_notes`] 预计算，非谱面字段。
+    #[serde(skip)]
+    pub highlight: bool,
 }
 
 /// 速度事件。

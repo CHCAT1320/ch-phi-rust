@@ -63,6 +63,8 @@ pub struct App {
     icon: Option<winit::window::Icon>,
     /// 游戏画面缩放比例（`--size`，1.0 = 铺满）。
     render_scale: f32,
+    /// MSAA 采样数（`--msaa`）。
+    msaa: u32,
 }
 
 impl App {
@@ -75,6 +77,7 @@ impl App {
         illustration: Option<String>,
         icon: Option<winit::window::Icon>,
         render_scale: Option<f32>,
+        msaa: u32,
     ) -> Self {
         Self {
             window: None,
@@ -86,6 +89,7 @@ impl App {
             illustration,
             icon,
             render_scale: render_scale.unwrap_or(1.0).max(0.01),
+            msaa,
         }
     }
 }
@@ -120,7 +124,7 @@ impl ApplicationHandler for App {
             window.set_window_icon(self.icon.clone());
             window.set_taskbar_icon(self.icon.clone());
         }
-        let renderer = Renderer::new(window.clone(), self.illustration.take());
+        let renderer = Renderer::new(window.clone(), self.illustration.take(), self.msaa);
 
         // 启动渲染线程
         let running = Arc::new(AtomicBool::new(true));

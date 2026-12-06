@@ -149,6 +149,7 @@ ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
     --recorder [WxH]        视频导出（需要 ffmpeg.exe）；可选导出尺寸，默认 1440x1080
     --random-sfx, --idk     随机打击音效：每次命中从 assets/audio/idk/ 随机取一个
     --size <比例>           游戏画面缩放比例（> 0，1.0 表示铺满），播放与导出均生效
+    --msaa <1|2|4>          MSAA 采样数（默认 4；降到 1/2 可提升性能）
     --chart <路径>          谱面 JSON 文件（等价于直接给出位置参数）
     --music <路径>          音乐文件（默认自动查找谱面目录下的 Music.*）
     --output, --out <路径>  导出视频的输出路径（仅 --recorder 有效）
@@ -184,6 +185,8 @@ struct Options {
     frames: Option<usize>,
     /// 随机打击音效（`--random-sfx`/`--idk`）。
     random_sfx: bool,
+    /// MSAA 采样数（`--msaa`，1/2/4）。
+    msaa: u32,
 }
 
 /// 取出选项取值：优先 `--flag=value`，否则消费后一个参数。
@@ -217,7 +220,7 @@ fn looks_like_size(s: &str) -> bool {
 
 /// 解析并校验命令行参数；`--help` 会打印帮助后退出。
 fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut o = Options::default();
+    let mut o = Options { msaa: 4, ..Default::default() };
     let mut positional: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -261,6 +264,16 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.scale = Some(n);
             }
             "--random-sfx" | "--idk" => o.random_sfx = true,
+            "--msaa" => {
+                let v = take_value(args, &mut i, inline, "--msaa")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("无效的 MSAA：{v}（应为 1、2 或 4）"))?;
+                if !matches!(n, 1 | 2 | 4) {
+                    return Err(format!("无效的 MSAA：{v}（应为 1、2 或 4）"));
+                }
+                o.msaa = n;
+            }
             "--chart" => o.chart = Some(take_value(args, &mut i, inline, "--chart")?),
             "--music" => o.music = Some(take_value(args, &mut i, inline, "--music")?),
             "--output" | "--out" => o.output = Some(take_value(args, &mut i, inline, "--output")?),
@@ -410,7 +423,7 @@ fn main() {
 
     // ---- 视频导出模式 ----
     if opts.recorder {
-        export::run(chart_path, music_path, chart, illustration, icon, opts.size, opts.scale, output_arg, ffmpeg_arg.map(std::path::PathBuf::from), opts.frames, opts.random_sfx);
+        export::run(chart_path, music_path, chart, illustration, icon, opts.size, opts.scale, output_arg, ffmpeg_arg.map(std::path::PathBuf::from), opts.frames, opts.random_sfx, opts.msaa);
         return;
     }
 
@@ -457,6 +470,6 @@ fn main() {
     let runtime = render_chart::ChartRuntime::new(&chart, sfx, music_len);
 
     // 窗口与渲染由 app 负责；渲染在独立线程中进行，拖动窗口时也不会停。
-    let mut app = app::App::new(audio, chart, music, runtime, illustration, icon, opts.scale);
+    let mut app = app::App::new(audio, chart, music, runtime, illustration, icon, opts.scale, opts.msaa);
     event_loop.run_app(&mut app).unwrap();
 }

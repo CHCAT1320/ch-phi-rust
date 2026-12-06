@@ -80,6 +80,7 @@ pub fn run(
     ffmpeg_arg: Option<PathBuf>,
     max_frames: Option<usize>,
     random_sfx: bool,
+    msaa: u32,
 ) {
     let ffmpeg = match ffmpeg_arg {
         Some(p) if p.is_file() => p,
@@ -125,11 +126,17 @@ pub fn run(
         window: None,
         renderer: None,
         child: None,
-        stdin: None,
+        frame_tx: None,
+        free_rx: None,
+        writer: None,
         size: size.unwrap_or((1440, 1080)),
         scale: scale.unwrap_or(1.0),
+        msaa,
+        prof_build_ms: 0.0, prof_submit_ms: 0.0, prof_read_ms: 0.0, prof_write_ms: 0.0, prof_present_ms: 0.0, prof_frames: 0,
         total: total.max(1),
         frame: 0,
+        written: 0,
+        pending_slot: None,
         start: Instant::now(),
         last_report: Instant::now(),
         done: false,
@@ -152,13 +159,31 @@ struct Recorder {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    /// 主线程 → 写盘线程 的帧队列（有界，ffmpeg 慢时反压）。
+    frame_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    /// 写盘线程归还的空缓冲，主线程复用以避免每帧分配。
+    free_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// 写盘线程句柄（线程内持有 ffmpeg stdin，并负责 `write_all`）。
+    writer: Option<std::thread::JoinHandle<()>>,
     /// 导出画面/窗口物理尺寸。
     size: (u32, u32),
     /// 游戏画面缩放比例（`--size`）。
     scale: f32,
+    /// MSAA 采样数（`--msaa`）。
+    msaa: u32,
+    /// 性能统计（毫秒累计）。
+    prof_build_ms: f64,
+    prof_submit_ms: f64,
+    prof_read_ms: f64,
+    prof_write_ms: f64,
+    prof_present_ms: f64,
+    prof_frames: u64,
     total: usize,
     frame: usize,
+    /// 已回读并写入管道的帧数。
+    written: usize,
+    /// 上一帧已提交但尚未回读的缓冲槽（0/1），用于回读流水线。
+    pending_slot: Option<usize>,
     start: Instant,
     last_report: Instant,
     done: bool,
@@ -168,64 +193,112 @@ impl Recorder {
     /// 渲染一帧 -> 管道给 ffmpeg -> 更新进度。
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.done { return; }
-        let Self { chart, runtime, renderer, window, stdin, .. } = self;
+        let Self { chart, runtime, renderer, window, frame_tx, free_rx, .. } = self;
         let renderer = renderer.as_mut().unwrap();
         let window = window.as_ref().unwrap();
-        let t = self.frame as f32 / FPS as f32;
+        let frame_tx = frame_tx.as_ref().unwrap();
+        let free_rx = free_rx.as_ref().unwrap();
+        let prev_slot = self.pending_slot;
+        let mut next_slot = None;
 
-        renderer.clear();
-        let size = renderer.render_size();
-        renderer.set_viewport(size, Fit::Contain);
-        renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
-        render_block::render(renderer, &chart.block_area_list, t, t);
-        render_chart::render(renderer, chart, runtime, t);
-        // `--size < 1` 时用绿色矩形标出「原视口」= 视频尺寸 × size（缩放后游戏画面占据的区域）。
-        if self.scale < 1.0 {
-            let sc = self.scale;
-            let green = [0.30, 0.85, 0.42, 1.0];
-            let th = 4.0;
-            let tw = 2.0 * th / size[0];
-            let thh = 2.0 * th / size[1];
-            renderer.draw_rect_ndc([0.0, sc - thh / 2.0], [2.0 * sc, thh], green);
-            renderer.draw_rect_ndc([0.0, -sc + thh / 2.0], [2.0 * sc, thh], green);
-            renderer.draw_rect_ndc([-sc + tw / 2.0, 0.0], [tw, 2.0 * sc], green);
-            renderer.draw_rect_ndc([sc - tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+        let mut prof_build = 0.0f64;
+        let mut prof_submit = 0.0f64;
+        if self.frame < self.total {
+            let t = self.frame as f32 / FPS as f32;
+            let prof0 = Instant::now();
+            renderer.clear();
+            let size = renderer.render_size();
+            renderer.set_viewport(size, Fit::Contain);
+            renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
+            render_block::render(renderer, &chart.block_area_list, t, t);
+            render_chart::render(renderer, chart, runtime, t);
+            // `--size < 1` 时用绿色矩形标出「原视口」= 视频尺寸 × size（缩放后游戏画面占据的区域）。
+            if self.scale < 1.0 {
+                let sc = self.scale;
+                let green = [0.30, 0.85, 0.42, 1.0];
+                let th = 4.0;
+                let tw = 2.0 * th / size[0];
+                let thh = 2.0 * th / size[1];
+                renderer.draw_rect_ndc([0.0, sc - thh / 2.0], [2.0 * sc, thh], green);
+                renderer.draw_rect_ndc([0.0, -sc + thh / 2.0], [2.0 * sc, thh], green);
+                renderer.draw_rect_ndc([-sc + tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+                renderer.draw_rect_ndc([sc - tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+            }
+            prof_build = prof0.elapsed().as_secs_f64() * 1000.0;
+
+            let prof1 = Instant::now();
+            let slot = self.frame % 2;
+            renderer.render_export(slot);
+            prof_submit = prof1.elapsed().as_secs_f64() * 1000.0;
+            next_slot = Some(slot);
+            self.frame += 1;
         }
-        renderer.render_export();
-        let pixels = renderer.read_export();
-        if let Some(sin) = stdin.as_mut() {
-            if sin.write_all(&pixels).is_err() {
-                eprintln!("ffmpeg 管道写入失败，提前结束。");
-                self.finish();
-                event_loop.exit();
-                return;
+
+        // 回读上一帧并交给写盘线程：GPU 渲染本帧、后台线程写上一帧、主线程拷贝当前帧三者重叠。
+        let mut prof_read = 0.0f64;
+        let mut prof_write = 0.0f64;
+        let mut pipe_failed = false;
+        if let Some(slot) = prev_slot {
+            let mut buf = match free_rx.recv() {
+                Ok(b) => b,
+                Err(_) => { pipe_failed = true; Vec::new() }
+            };
+            if !pipe_failed {
+                let prof2 = Instant::now();
+                renderer.read_export_into(slot, &mut buf);
+                prof_read = prof2.elapsed().as_secs_f64() * 1000.0;
+
+                let prof3 = Instant::now();
+                if frame_tx.send(buf).is_err() {
+                    pipe_failed = true;
+                } else {
+                    self.written += 1;
+                }
+                prof_write = prof3.elapsed().as_secs_f64() * 1000.0;
             }
         }
+        self.pending_slot = next_slot;
 
-        // 进度显示
-        let pct = (self.frame + 1) as f32 / self.total as f32;
+        self.prof_build_ms += prof_build;
+        self.prof_submit_ms += prof_submit;
+        self.prof_read_ms += prof_read;
+        self.prof_write_ms += prof_write;
+        self.prof_frames += 1;
+
+        // 进度：按已写出帧数统计；进度窗每 8 帧更新一次（省一次额外渲染）。
+        let pct = (self.written as f32 / self.total as f32).clamp(0.0, 1.0);
         let elapsed = self.start.elapsed().as_secs_f32();
-        let enc_fps = if elapsed > 0.0 { (self.frame + 1) as f32 / elapsed } else { 0.0 };
-        let eta = if enc_fps > 0.0 { (self.total - self.frame - 1) as f32 / enc_fps } else { 0.0 };
-        let title = "ch-phi-rust 视频导出";
-        let lines = vec![
-            format!("{:>6}/{} 帧  {:.1}%", self.frame + 1, self.total, pct * 100.0),
-            format!("{:.1} fps  已用 {:.0}s  剩余 {:.0}s", enc_fps, elapsed, eta),
-            format!("{}", self.out),
-        ];
-        renderer.present_progress(title, &lines, pct);
-        window.set_title(&format!("ch-phi-rust 导出 {:.1}%", pct * 100.0));
+        let enc_fps = if elapsed > 0.0 { self.written as f32 / elapsed } else { 0.0 };
+        let eta = if enc_fps > 0.0 { (self.total - self.written) as f32 / enc_fps } else { 0.0 };
+        if !pipe_failed && (self.written % 8 == 0 || self.written >= self.total) {
+            let title = "ch-phi-rust 视频导出";
+            let lines = vec![
+                format!("{:>6}/{} 帧  {:.1}%", self.written, self.total, pct * 100.0),
+                format!("{:.1} fps  已用 {:.0}s  剩余 {:.0}s", enc_fps, elapsed, eta),
+                format!("{}", self.out),
+            ];
+            let prof4 = Instant::now();
+            renderer.present_progress(title, &lines, pct);
+            window.set_title(&format!("ch-phi-rust 导出 {:.1}%", pct * 100.0));
+            self.prof_present_ms += prof4.elapsed().as_secs_f64() * 1000.0;
+        }
 
-        if self.last_report.elapsed() >= Duration::from_millis(500) || self.frame + 1 == self.total {
+        if self.last_report.elapsed() >= Duration::from_millis(500) || self.written >= self.total {
             println!(
                 "[导出] {:>6}/{} 帧  {:6.2}%  编码 {:.1} fps  已用 {:.1}s  剩余 {:.1}s",
-                self.frame + 1, self.total, pct * 100.0, enc_fps, elapsed, eta
+                self.written, self.total, pct * 100.0, enc_fps, elapsed, eta
             );
             self.last_report = Instant::now();
         }
 
-        self.frame += 1;
-        if self.frame >= self.total {
+        if pipe_failed {
+            eprintln!("ffmpeg 管道写入失败，提前结束。");
+            self.finish();
+            event_loop.exit();
+            return;
+        }
+
+        if self.written >= self.total {
             self.finish();
             event_loop.exit();
         } else {
@@ -237,7 +310,12 @@ impl Recorder {
     fn finish(&mut self) {
         if self.done { return; }
         self.done = true;
-        drop(self.stdin.take());
+        // 关闭帧队列 → 写盘线程写完队列后退出；再等待 ffmpeg 收尾。
+        drop(self.frame_tx.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        drop(self.free_rx.take());
         if let Some(mut child) = self.child.take() {
             match child.wait() {
                 Ok(st) if st.success() => println!("导出完成：{}", self.out),
@@ -246,8 +324,33 @@ impl Recorder {
             }
         }
         let secs = self.start.elapsed().as_secs_f32();
-        let fps = if secs > 0.0 { self.frame as f32 / secs } else { 0.0 };
-        println!("渲染总耗时：{secs:.2}s（{} 帧，平均 {fps:.1} fps）", self.frame);
+        let fps = if secs > 0.0 { self.written as f32 / secs } else { 0.0 };
+        println!("渲染总耗时：{secs:.2}s（{} 帧，平均 {fps:.1} fps）", self.written);
+        if self.prof_frames > 0 {
+            let n = self.prof_frames as f64;
+            let rf_render = self.frame.max(1) as f64;
+            let (poll, copy, frames, prep, enc, ccmd, fin, sub) = self
+                .renderer
+                .as_ref()
+                .map(|r| (r.stat_poll_ms, r.stat_copy_ms, r.stat_frames, r.stat_prepare_ms, r.stat_encode_ms, r.stat_copycmd_ms, r.stat_finish_ms, r.stat_submit_ms))
+                .unwrap_or((0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0));
+            let rf = frames.max(1) as f64;
+            println!(
+                "[profile] 每帧 构建={:.2}ms 提交={:.2}ms（准备={:.2} 录制={:.2} 拷贝cmd={:.2} finish={:.2} submit={:.2}） 回读={:.2}ms（等待={:.2} 行拷贝={:.2}） 管道写={:.2}ms 进度窗={:.2}ms",
+                self.prof_build_ms / n,
+                self.prof_submit_ms / n,
+                prep / rf_render,
+                enc / rf_render,
+                ccmd / rf_render,
+                fin / rf_render,
+                sub / rf_render,
+                self.prof_read_ms / n,
+                poll / rf,
+                copy / rf,
+                self.prof_write_ms / n,
+                self.prof_present_ms / n,
+            );
+        }
     }
 }
 
@@ -267,7 +370,7 @@ impl ApplicationHandler for Recorder {
             attrs = attrs.with_taskbar_icon(self.icon.clone());
         }
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
-        let mut renderer = Renderer::new(window.clone(), self.illustration.take());
+        let mut renderer = Renderer::new(window.clone(), self.illustration.take(), self.msaa);
         renderer.set_vsync(false);
         // 窗口与视频尺寸解耦：RT 按视频尺寸渲染，窗口仅显示进度。
         renderer.set_render_size(vw, vh);
@@ -278,7 +381,25 @@ impl ApplicationHandler for Recorder {
 
         let (child, stdin) = spawn_ffmpeg(&self.ffmpeg, &self.enc_args, &self.music_path, &self.sfx_wav, &self.out, FPS, vw, vh, self.total as f32 / FPS as f32);
         self.child = Some(child);
-        self.stdin = Some(stdin);
+        // 后台写盘线程：主线程只负责回读并投递帧，避免每帧同步阻塞在 ffmpeg 管道上。
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        for _ in 0..3 {
+            let _ = free_tx.send(Vec::new());
+        }
+        self.writer = Some(std::thread::spawn(move || {
+            let mut sin = stdin;
+            while let Ok(buf) = frame_rx.recv() {
+                if sin.write_all(&buf).is_err() {
+                    break;
+                }
+                if free_tx.send(buf).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.frame_tx = Some(frame_tx);
+        self.free_rx = Some(free_rx);
         self.start = Instant::now();
         self.last_report = Instant::now();
         self.window = Some(window.clone());
