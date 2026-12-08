@@ -132,7 +132,7 @@ pub fn run(
         size: size.unwrap_or((1440, 1080)),
         scale: scale.unwrap_or(1.0),
         msaa,
-        prof_build_ms: 0.0, prof_submit_ms: 0.0, prof_read_ms: 0.0, prof_write_ms: 0.0, prof_present_ms: 0.0, prof_frames: 0,
+        prof_build_ms: 0.0, prof_submit_ms: 0.0, prof_read_ms: 0.0, prof_write_ms: 0.0, prof_present_ms: 0.0, prof_pool_ms: 0.0, prof_frames: 0,
         total: total.max(1),
         frame: 0,
         written: 0,
@@ -177,6 +177,8 @@ struct Recorder {
     prof_read_ms: f64,
     prof_write_ms: f64,
     prof_present_ms: f64,
+    /// 等待写盘线程归还空缓冲的时间（ffmpeg 反压）。
+    prof_pool_ms: f64,
     prof_frames: u64,
     total: usize,
     frame: usize,
@@ -239,10 +241,12 @@ impl Recorder {
         let mut prof_write = 0.0f64;
         let mut pipe_failed = false;
         if let Some(slot) = prev_slot {
+            let tpool = Instant::now();
             let mut buf = match free_rx.recv() {
                 Ok(b) => b,
                 Err(_) => { pipe_failed = true; Vec::new() }
             };
+            self.prof_pool_ms += tpool.elapsed().as_secs_f64() * 1000.0;
             if !pipe_failed {
                 let prof2 = Instant::now();
                 renderer.read_export_into(slot, &mut buf);
@@ -336,7 +340,7 @@ impl Recorder {
                 .unwrap_or((0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0));
             let rf = frames.max(1) as f64;
             println!(
-                "[profile] 每帧 构建={:.2}ms 提交={:.2}ms（准备={:.2} 录制={:.2} 拷贝cmd={:.2} finish={:.2} submit={:.2}） 回读={:.2}ms（等待={:.2} 行拷贝={:.2}） 管道写={:.2}ms 进度窗={:.2}ms",
+                "[profile] 每帧 构建={:.2}ms 提交={:.2}ms（准备={:.2} 录制={:.2} 拷贝cmd={:.2} finish={:.2} submit={:.2}） 回读={:.2}ms（等待={:.2} 行拷贝={:.2}） 管道写={:.2}ms 进度窗={:.2}ms 等空缓冲={:.2}ms",
                 self.prof_build_ms / n,
                 self.prof_submit_ms / n,
                 prep / rf_render,
@@ -349,6 +353,7 @@ impl Recorder {
                 copy / rf,
                 self.prof_write_ms / n,
                 self.prof_present_ms / n,
+                self.prof_pool_ms / n,
             );
         }
     }
