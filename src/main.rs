@@ -150,6 +150,8 @@ ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
     --random-sfx, --idk     随机打击音效：每次命中从 assets/audio/idk/ 随机取一个
     --size <比例>           游戏画面缩放比例（> 0，1.0 表示铺满），播放与导出均生效
     --msaa <1|2|4>          MSAA 采样数（默认 4；降到 1/2 可提升性能）
+    --fps <0~1000>          播放目标帧率（0/省略 = 不限制）
+    --vsync                 播放开启垂直同步（无撕裂，按显示器刷新率）
     --chart <路径>          谱面 JSON 文件（等价于直接给出位置参数）
     --music <路径>          音乐文件（默认自动查找谱面目录下的 Music.*）
     --output, --out <路径>  导出视频的输出路径（仅 --recorder 有效）
@@ -187,6 +189,10 @@ struct Options {
     random_sfx: bool,
     /// MSAA 采样数（`--msaa`，1/2/4）。
     msaa: u32,
+    /// 播放目标帧率（`--fps`，0 = 不限制）。
+    fps: Option<u32>,
+    /// 播放是否开启垂直同步（`--vsync`）。
+    vsync: bool,
 }
 
 /// 取出选项取值：优先 `--flag=value`，否则消费后一个参数。
@@ -288,6 +294,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 o.frames = Some(n);
             }
+            "--fps" => {
+                let v = take_value(args, &mut i, inline, "--fps")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("无效的帧率：{v}（应为 0~1000，0 表示不限制）"))?;
+                if n > 1000 {
+                    return Err(format!("无效的帧率：{v}（应为 0~1000，0 表示不限制）"));
+                }
+                o.fps = Some(n);
+            }
+            "--vsync" => o.vsync = true,
             "--" => {
                 // 之后所有参数都视为位置参数。
                 for extra in &args[i + 1..] {
@@ -479,6 +496,6 @@ fn main() {
     let runtime = render_chart::ChartRuntime::new(&chart, sfx, music_len);
 
     // 窗口与渲染由 app 负责；渲染在独立线程中进行，拖动窗口时也不会停。
-    let mut app = app::App::new(audio, chart, music, runtime, illustration, icon, opts.scale, opts.msaa);
+    let mut app = app::App::new(audio, chart, music, runtime, illustration, icon, opts.scale, opts.msaa, opts.fps, opts.vsync);
     event_loop.run_app(&mut app).unwrap();
 }

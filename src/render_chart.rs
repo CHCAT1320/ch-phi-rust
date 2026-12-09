@@ -511,13 +511,34 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
             renderer.save();
             renderer.translate(center[0], center[1]);
             renderer.rotate(angle);
-            for (side, notes) in [(1.0f32, &line.notes_above), (-1.0f32, &line.notes_below)] {
-                for note in notes {
-                    let highlight = note.highlight;
-                    if note.note_type == 3 {
-                        draw_hold(renderer, note, side, time_t, line_fp, w, h, note_width, highlight, line.bpm);
-                    } else {
-                        draw_note(renderer, note, side, time_t, line_fp, w, h, note_width, highlight);
+            for (side_idx, (side, notes)) in [(1.0f32, &line.notes_above), (-1.0f32, &line.notes_below)].into_iter().enumerate() {
+                if runtime.notes_sorted[line_index][side_idx] {
+                    // 二分出第一个 time > time_t；之前的非 Hold 必被 `draw_note` 剔除，
+                    // 只需补画其中的 Hold（可能仍在持续/未被线越过）。
+                    let idx = notes.partition_point(|n| n.time <= time_t);
+                    for &hold_idx in &runtime.hold_indices[line_index][side_idx] {
+                        if hold_idx >= idx {
+                            break;
+                        }
+                        let note = &notes[hold_idx];
+                        draw_hold(renderer, note, side, time_t, line_fp, w, h, note_width, note.highlight, line.bpm);
+                    }
+                    for note in &notes[idx..] {
+                        let highlight = note.highlight;
+                        if note.note_type == 3 {
+                            draw_hold(renderer, note, side, time_t, line_fp, w, h, note_width, highlight, line.bpm);
+                        } else {
+                            draw_note(renderer, note, side, time_t, line_fp, w, h, note_width, highlight);
+                        }
+                    }
+                } else {
+                    for note in notes {
+                        let highlight = note.highlight;
+                        if note.note_type == 3 {
+                            draw_hold(renderer, note, side, time_t, line_fp, w, h, note_width, highlight, line.bpm);
+                        } else {
+                            draw_note(renderer, note, side, time_t, line_fp, w, h, note_width, highlight);
+                        }
                     }
                 }
             }
@@ -630,6 +651,10 @@ pub struct ChartRuntime {
     music_len: f32,
     /// 各判定线预积分后的 `floorPosition` 采样器（与 `judge_line_list` 一一对应）。
     line_fp: Vec<LineFloorPosition>,
+    /// 各判定线 `[上, 下]` 音符是否按 `time` 升序（只有升序才能二分跳过已过非 Hold）。
+    notes_sorted: Vec<[bool; 2]>,
+    /// 各判定线 `[上, 下]` 的 Hold 音符下标（随 `time` 升序），用于补画已过 Hold。
+    hold_indices: Vec<[Vec<usize>; 2]>,
 }
 
 impl ChartRuntime {
@@ -686,6 +711,26 @@ impl ChartRuntime {
             .iter()
             .map(|line| LineFloorPosition::new(&line.speed_events, line.bpm))
             .collect();
+        // 记录音符是否按 time 升序，以及 Hold 下标（用于二分跳过已过非 Hold）。
+        let mut notes_sorted = Vec::with_capacity(chart.judge_line_list.len());
+        let mut hold_indices = Vec::with_capacity(chart.judge_line_list.len());
+        for line in &chart.judge_line_list {
+            // 仅当按 time 升序、且非 Hold 的 hold_time 为 0 时，才能用二分安全跳过已过非 Hold。
+            let sorted = |notes: &[Note]| {
+                notes.windows(2).all(|w| w[0].time <= w[1].time)
+                    && notes.iter().all(|n| n.note_type == 3 || n.hold_time <= 0.0)
+            };
+            let holds = |notes: &[Note]| {
+                notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.note_type == 3)
+                    .map(|(i, _)| i)
+                    .collect::<Vec<usize>>()
+            };
+            notes_sorted.push([sorted(&line.notes_above), sorted(&line.notes_below)]);
+            hold_indices.push([holds(&line.notes_above), holds(&line.notes_below)]);
+        }
         Self {
             events,
             cursor: 0,
@@ -701,6 +746,8 @@ impl ChartRuntime {
             score: 0.0,
             music_len,
             line_fp,
+            notes_sorted,
+            hold_indices,
         }
     }
 
@@ -937,8 +984,8 @@ impl ChartRuntime {
         let white = [1.0, 1.0, 1.0, 1.0];
         let watermark = concat!(env!("CARGO_PKG_NAME"), " v", env!("CARGO_PKG_VERSION"), " all code by CHCAT1320");
         let wm_px = 12.0 * s;
-        let wm_w = renderer.measure_text(watermark, wm_px);
-        renderer.draw_text_top(watermark, w / 2.0 - wm_w - 10.0 * s, -h / 2.0 + 5.0 * s, wm_px, white);
+        let key = [w.to_bits(), h.to_bits(), wm_px.to_bits()];
+        renderer.draw_text_top_cached(key, watermark, w / 2.0 - 10.0 * s, -h / 2.0 + 5.0 * s, wm_px, white);
     }
 }
 

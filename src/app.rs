@@ -65,6 +65,10 @@ pub struct App {
     render_scale: f32,
     /// MSAA 采样数（`--msaa`）。
     msaa: u32,
+    /// 播放目标帧率（`--fps`，`None`/0 = 不限制）。
+    target_fps: Option<u32>,
+    /// 播放是否开启垂直同步（`--vsync`）。
+    vsync: bool,
 }
 
 impl App {
@@ -78,6 +82,8 @@ impl App {
         icon: Option<winit::window::Icon>,
         render_scale: Option<f32>,
         msaa: u32,
+        target_fps: Option<u32>,
+        vsync: bool,
     ) -> Self {
         Self {
             window: None,
@@ -90,6 +96,8 @@ impl App {
             icon,
             render_scale: render_scale.unwrap_or(1.0).max(0.01),
             msaa,
+            target_fps: target_fps.filter(|&n| n > 0),
+            vsync,
         }
     }
 }
@@ -134,8 +142,10 @@ impl ApplicationHandler for App {
         let running_thread = Arc::clone(&running);
         let render_window = Arc::clone(&window);
         let render_scale = self.render_scale;
+        let target_fps = self.target_fps;
+        let vsync = self.vsync;
         let handle = thread::spawn(move || {
-            render_loop(renderer, chart, music, runtime, render_window, running_thread, render_scale);
+            render_loop(renderer, chart, music, runtime, render_window, running_thread, render_scale, target_fps, vsync);
         });
 
         self.window = Some(window);
@@ -190,15 +200,22 @@ fn render_loop(
     window: Arc<Window>,
     running: Arc<AtomicBool>,
     render_scale: f32,
+    target_fps: Option<u32>,
+    vsync: bool,
 ) {
     // `--size` 的游戏画面缩放（之前只在导出模式生效，播放模式被丢弃）。
     renderer.set_render_scale(render_scale);
+    // 垂直同步只在启动时设置一次（`--vsync`）；默认关闭（不限帧）。
+    renderer.set_vsync(vsync);
+    // `--fps N`：按绝对时间轴对齐帧；`None`/0 表示不限制。
+    let frame_dur = target_fps.map(|n| Duration::from_secs_f32(1.0 / n as f32));
     let mut last_report = Instant::now();
     let start = Instant::now();
     let initial = renderer.window_size();
     let mut last_size = [initial[0] as u32, initial[1] as u32];
 
     while running.load(Ordering::Relaxed) {
+        let frame_start = Instant::now();
         // 直接轮询窗口物理尺寸。Windows 在拖动/缩放时进入系统模态循环，winit 会把
         // `Resized` 缓冲到松手后才派发，若只依赖该事件，拖动期间判定线尺寸不变、
         // 交换链也不重配，看起来就是「窗口不刷新」。轮询可绕开这个缓冲。
@@ -216,7 +233,6 @@ fn render_loop(
         let size = renderer.window_size();
         renderer.set_viewport(size, Fit::Contain);
         renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
-        renderer.set_vsync(false);
 
         // 按当前播放时间绘制块与谱面判定线
         let chart_time = music.position() - chart.offset;
@@ -246,7 +262,25 @@ fn render_loop(
             println!("time: {:.2}s, fps: {:.1}", music.position(), renderer.fps());
         }
 
-        // 轻微让出，避免占满 CPU
-        thread::sleep(Duration::from_millis(1));
+        // 帧步进：有限帧率时按截止时间 sleep + 自旋；不限帧时让出线程。
+        match frame_dur {
+            Some(dur) => {
+                let deadline = frame_start + dur;
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remain = deadline - now;
+                    if remain > Duration::from_millis(1) {
+                        thread::sleep(remain - Duration::from_micros(500));
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            None => std::thread::yield_now(),
+        }
     }
 }
+

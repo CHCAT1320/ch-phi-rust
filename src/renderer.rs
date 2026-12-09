@@ -829,6 +829,8 @@ pub struct Renderer {
     top_text_buffer: wgpu::Buffer,
     top_text_capacity: usize,
     top_text_vertices: Vec<NoteVertex>,
+    /// 静态最上层文本缓存：`([w,h,字号] 的 bits, 宽度, 顶点)`，避免每帧重建水印。
+    static_top_text: Option<([u32; 3], f32, Vec<NoteVertex>)>,
 
     /// 视频导出的离屏渲染目标（`RENDER_ATTACHMENT | COPY_SRC`）。
     export_rt: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -1107,7 +1109,7 @@ impl Renderer {
             note_draws: Vec::new(), note_order: Vec::new(), text_scratch: Vec::new(),
             note_pipeline, note_bind_groups, note_tex_size, note_tex_alpha, note_tex_blue, note_buffer, note_capacity: INITIAL_NOTE_CAPACITY, note_vertices: Vec::new(), note_sprites: Vec::new(), hit_frame_count,
             font, glyphs: HashMap::new(), ui_images, atlas_data, atlas_x: atlas_cursor.0, atlas_y: atlas_cursor.1, atlas_row_h: atlas_cursor.2, atlas_dirty: true,
-            text_atlas_tex, text_bg, text_pipeline, text_buffer, text_capacity: INITIAL_NOTE_CAPACITY, text_vertices: Vec::new(), top_text_buffer, top_text_capacity: INITIAL_NOTE_CAPACITY, top_text_vertices: Vec::new(),
+            text_atlas_tex, text_bg, text_pipeline, text_buffer, text_capacity: INITIAL_NOTE_CAPACITY, text_vertices: Vec::new(), top_text_buffer, top_text_capacity: INITIAL_NOTE_CAPACITY, top_text_vertices: Vec::new(), static_top_text: None,
             export_rt: None, export_buffers: [None, None], export_submissions: [None, None], export_padded_bytes_per_row: 0, export_size: [0, 0],
             stat_poll_ms: 0.0, stat_copy_ms: 0.0, stat_frames: 0, stat_prepare_ms: 0.0, stat_encode_ms: 0.0, stat_copycmd_ms: 0.0, stat_finish_ms: 0.0, stat_submit_ms: 0.0,
         }
@@ -1265,6 +1267,23 @@ impl Renderer {
     /// 与水印等「最上层」文本：在 active 块合成**之后**绘制，不受块影响。
     pub fn draw_text_top(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4]) {
         self.draw_text_impl(text, x, baseline_y, px, color, true);
+    }
+
+    /// 绘制带缓存的静态最上层文本（水印）：`key` 变化（窗口尺寸/字号）时重建。
+    /// `right_x` 为文本右边界；返回文本宽度。缓存命中时只追加已生成的顶点。
+    pub fn draw_text_top_cached(&mut self, key: [u32; 3], text: &str, right_x: f32, baseline_y: f32, px: f32, color: [f32; 4]) -> f32 {
+        if self.static_top_text.as_ref().map(|(k, _, _)| *k) == Some(key) {
+            let (_, w, verts) = self.static_top_text.take().unwrap();
+            self.top_text_vertices.extend_from_slice(&verts);
+            self.static_top_text = Some((key, w, verts));
+            return w;
+        }
+        let w = self.measure_text(text, px);
+        let start = self.top_text_vertices.len();
+        self.draw_text_top(text, right_x - w, baseline_y, px, color);
+        let verts = self.top_text_vertices[start..].to_vec();
+        self.static_top_text = Some((key, w, verts));
+        w
     }
 
     fn draw_text_impl(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4], top: bool) {
