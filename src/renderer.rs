@@ -601,6 +601,7 @@ fn active_shader() -> String {
 @group(0) @binding(8) var spark_samp: sampler;
 @group(0) @binding(9) var scene_tex: texture_2d<f32>;
 @group(0) @binding(10) var effect_samp: sampler;
+@group(0) @binding(11) var scene_samp: sampler;
 {FULLSCREEN_VS}
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
@@ -645,7 +646,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         // _SceneColor = sceneColorRT（C# `activeBlockMaterial._SceneColor`）。原版在
         // 像素化基 UV + disp*_DisplaceStrength 处采样（u_xlat16.xy）。
         let base = (floor((in.uv * u.screen.xy) / pixv) * pixv + pixv * 0.5) / u.screen.xy + disp * u.displace.y;
-        let scene = textureSample(scene_tex, samp, base).rgb;
+        let scene = textureSample(scene_tex, scene_samp, base).rgb;
         let k = vec4<f32>(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
         let p = select(vec4<f32>(scene.b, scene.g, k.w, k.z), vec4<f32>(scene.g, scene.b, k.x, k.y), scene.g >= scene.b);
         let q = select(vec4<f32>(p.x, p.y, p.w, scene.r), vec4<f32>(scene.r, p.y, p.z, p.x), scene.r >= p.x);
@@ -745,6 +746,8 @@ pub struct Renderer {
     block_uniform: wgpu::Buffer,
     glow_configs: Vec<wgpu::Buffer>,
     rt_sampler: wgpu::Sampler,
+    /// 场景色专用采样器：active 位移后的 UV 可能越界，越界时夹到边缘（不 wrap）。
+    scene_sampler: wgpu::Sampler,
     disp_sampler: wgpu::Sampler,
     spark_sampler: wgpu::Sampler,
     effect_sampler: wgpu::Sampler,
@@ -912,6 +915,8 @@ impl Renderer {
         // 贴图导入设置（`materials.md`）：Block=Clamp/sRGB、BlockNoise1=Mirror/sRGB、PointNoise=Repeat/Linear
         let mask_sampler = make_sampler(&device, "mask sampler", wgpu::AddressMode::ClampToEdge);
         let rt_sampler = make_sampler(&device, "rt sampler", wgpu::AddressMode::Repeat);
+        // `_SceneColor` 用 Clamp：active 的位移 UV 越界时不要平铺采样（否则会取到画面另一端的像素）。
+        let scene_sampler = make_sampler(&device, "scene sampler", wgpu::AddressMode::ClampToEdge);
         let disp_sampler = make_sampler(&device, "disp sampler", wgpu::AddressMode::MirrorRepeat);
         let spark_sampler = make_sampler(&device, "spark sampler", wgpu::AddressMode::Repeat);
         // effectRT 是 13 张 RT 中唯一的 Bilinear（其余含所有块遮罩均为 Point）
@@ -1086,7 +1091,7 @@ impl Renderer {
         let glow_final_bg = bg_glow_final(&device, &block_uniform, &ping_a.1, &rt_sampler);
         let disabled_bg = bg_disabled(&device, &block_uniform, &rt_composed_disabled.1, &disp_tex.view, &spark_tex.view, &rt_sampler, &disp_sampler, &spark_sampler);
         let ready_bg = bg_ready(&device, &block_uniform, &rt_ready_normal.1, &rt_ready_subtract.1, &rt_composed_disabled.1, &rt_sampler);
-        let active_bg = bg_active(&device, &block_uniform, &rt_composed_enabled.1, &rt_effect.1, &rt_ready_out.1, &disp_tex.view, &spark_tex.view, &rt_scene.1, &rt_sampler, &disp_sampler, &spark_sampler, &effect_sampler);
+        let active_bg = bg_active(&device, &block_uniform, &rt_composed_enabled.1, &rt_effect.1, &rt_ready_out.1, &disp_tex.view, &spark_tex.view, &rt_scene.1, &scene_sampler, &rt_sampler, &disp_sampler, &spark_sampler, &effect_sampler);
         let scene_bg = bg_scene(&device, &rt_scene_full.1, &rt_subtract.1, &rt_sampler);
         let copy_bg = bg_copy(&device, &rt_scene_full.1, &rt_sampler);
         let bg_bg = bg_copy(&device, &bg_view, &bg_sampler);
@@ -1105,7 +1110,7 @@ impl Renderer {
             pipeline, vertex_buffer, vertex_capacity: INITIAL_VERTEX_CAPACITY,
             sprite_pipeline, sprite_pipeline_rg8, compose1_pipeline, compose2_pipeline, edge_pipeline, glow_pipeline, glow_final_pipeline, subtract_pipeline, subtract_pipeline_rg8, disabled_pipeline, ready_pipeline, active_pipeline, scene_pipeline, copy_pipeline, overlay_pipeline,
             sprite_bg, compose1_bg, compose2_bg, edge_bg, glow_bgs, glow_final_bg, disabled_bg, ready_bg, active_bg, scene_bg, copy_bg, bg_bg, overlay_bg_a, overlay_bg_b,
-            block_vertex_buffer, block_capacity: INITIAL_BLOCK_CAPACITY, block_uniform, glow_configs, rt_sampler, disp_sampler, spark_sampler, effect_sampler,
+            block_vertex_buffer, block_capacity: INITIAL_BLOCK_CAPACITY, block_uniform, glow_configs, rt_sampler, scene_sampler, disp_sampler, spark_sampler, effect_sampler,
             disp_view: disp_tex.view, spark_view: spark_tex.view,
             rt_normal, rt_subtract, rt_disabled_normal, rt_disabled_subtract, rt_ready_normal, rt_ready_subtract, rt_ready_out, rt_composed_enabled, rt_composed_disabled, rt_effect, ping_a, ping_b, rt_scene_full, rt_scene, mask_msaa, scene_full_msaa,
             block_time: 0.0, size: surface_size, render_size: surface_size, render_scale: 1.0, design, fit: Fit::default(), origin: [0.0, 0.0], y_up: false, ctm: Affine2::IDENTITY, transform_stack: Vec::new(), fps: Fps::new(), vsync, msaa,
@@ -1451,7 +1456,7 @@ impl Renderer {
         let gf = bg_glow_final(&self.device, &self.block_uniform, &self.ping_a.1, &self.rt_sampler);
         let db = bg_disabled(&self.device, &self.block_uniform, &self.rt_composed_disabled.1, &disp, &spark, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler);
         let rb = bg_ready(&self.device, &self.block_uniform, &self.rt_ready_normal.1, &self.rt_ready_subtract.1, &self.rt_composed_disabled.1, &self.rt_sampler);
-        let ab = bg_active(&self.device, &self.block_uniform, &self.rt_composed_enabled.1, &self.rt_effect.1, &self.rt_ready_out.1, &disp, &spark, &self.rt_scene.1, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler, &self.effect_sampler);
+        let ab = bg_active(&self.device, &self.block_uniform, &self.rt_composed_enabled.1, &self.rt_effect.1, &self.rt_ready_out.1, &disp, &spark, &self.rt_scene.1, &self.scene_sampler, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler, &self.effect_sampler);
         let sb = bg_scene(&self.device, &self.rt_scene_full.1, &self.rt_subtract.1, &self.rt_sampler);
         self.copy_bg = bg_copy(&self.device, &self.rt_scene_full.1, &self.rt_sampler);
         self.glow_final_bg = gf;
@@ -2120,7 +2125,7 @@ fn create_glow_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "glow", &
 fn create_glow_final_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "glow_final", &[ub(0), tex(1), smp(2)]) }
 fn create_disabled_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "disabled", &[ub(0), tex(1), tex(2), tex(3), smp(4), smp(5), smp(6)]) }
 fn create_ready_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "ready", &[ub(0), tex(1), tex(2), tex(3), smp(4)]) }
-fn create_active_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "active", &[ub(0), tex(1), tex(2), tex(3), tex(4), tex(5), smp(6), smp(7), smp(8), tex(9), smp(10)]) }
+fn create_active_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "active", &[ub(0), tex(1), tex(2), tex(3), tex(4), tex(5), smp(6), smp(7), smp(8), tex(9), smp(10), smp(11)]) }
 fn create_scene_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "scene", &[tex(0), tex(1), smp(2)]) }
 fn create_copy_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "copy", &[tex(0), smp(1)]) }
 fn create_note_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "note", &[tex(0), smp(1)]) }
@@ -2150,8 +2155,8 @@ fn bg_ready(d: &wgpu::Device, u: &wgpu::Buffer, ready_n: &wgpu::TextureView, rea
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_ready_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ready_n) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ready_s) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(compose) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 #[allow(clippy::too_many_arguments)]
-fn bg_active(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, t2: &wgpu::TextureView, t3: &wgpu::TextureView, t4: &wgpu::TextureView, t5: &wgpu::TextureView, rt_s: &wgpu::Sampler, disp_s: &wgpu::Sampler, spark_s: &wgpu::Sampler, effect_s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_active_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t3) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(t4) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(spark_s) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t5) }, wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(effect_s) }] })
+fn bg_active(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, t2: &wgpu::TextureView, t3: &wgpu::TextureView, t4: &wgpu::TextureView, t5: &wgpu::TextureView, scene_s: &wgpu::Sampler, rt_s: &wgpu::Sampler, disp_s: &wgpu::Sampler, spark_s: &wgpu::Sampler, effect_s: &wgpu::Sampler) -> wgpu::BindGroup {
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_active_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t3) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(t4) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(spark_s) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t5) }, wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(effect_s) }, wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(scene_s) }] })
 }
 fn bg_scene(d: &wgpu::Device, scene: &wgpu::TextureView, subtract: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_scene_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(subtract) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
