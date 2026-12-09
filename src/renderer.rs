@@ -44,6 +44,9 @@ const MASK2_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 /// MSAA 采样数：块遮罩光栅化 与 场景（背景/线/Disabled）都用 4×，随后 resolve。
 const MSAA_SAMPLES: u32 = 4;
 
+/// 导出回读槽位数：主线程最多可领先写盘线程这么多帧（互不覆盖）。
+pub const EXPORT_SLOTS: usize = 3;
+
 pub const PHASE_NORMAL: f32 = 0.0;
 pub const PHASE_SUBTRACT: f32 = 1.0;
 pub const PHASE_DISABLED_NORMAL: f32 = 2.0;
@@ -834,21 +837,13 @@ pub struct Renderer {
 
     /// 视频导出的离屏渲染目标（`RENDER_ATTACHMENT | COPY_SRC`）。
     export_rt: Option<(wgpu::Texture, wgpu::TextureView)>,
-    /// 视频导出的双缓冲回读缓冲（`COPY_DST | MAP_READ`）：每帧 copy 到其一，
-    /// 读取上一帧的另一个，从而重叠 GPU 渲染与 CPU 拷贝/写管道。
-    export_buffers: [Option<wgpu::Buffer>; 2],
-    /// 每个回读缓冲最近一次 copy 的提交序号，用于只等待对应提交（而非全部）。
-    export_submissions: [Option<wgpu::SubmissionIndex>; 2],
+    /// 视频导出的回读缓冲（`COPY_DST | MAP_READ`）。主线程写入空闲槽位，
+    /// 写盘线程负责 map + 直接写管道，写完后归还槽位。
+    export_buffers: [Option<wgpu::Buffer>; EXPORT_SLOTS],
     /// 回读缓冲每行对齐后的字节数（`COPY_BYTES_PER_ROW_ALIGNMENT` 对齐）。
     export_padded_bytes_per_row: u32,
     /// 导出尺寸 `[w, h]`。
     export_size: [u32; 2],
-    /// 性能统计：`read_export` 中 GPU 等待（poll）累计毫秒。
-    pub stat_poll_ms: f64,
-    /// 性能统计：`read_export` 中行拷贝累计毫秒。
-    pub stat_copy_ms: f64,
-    /// 性能统计：`read_export` 调用次数。
-    pub stat_frames: u64,
     /// 性能统计：`render_export` 中 `prepare_frame` 累计毫秒。
     pub stat_prepare_ms: f64,
     /// 性能统计：`render_export` 中 `encode_scene`（录制 pass）累计毫秒。
@@ -859,6 +854,15 @@ pub struct Renderer {
     pub stat_finish_ms: f64,
     /// 性能统计：`render_export` 中 `queue.submit` 累计毫秒。
     pub stat_submit_ms: f64,
+}
+
+/// 导出回读资源（跨线程）：写盘线程用它等待提交、map 缓冲并直接写管道。
+pub struct ExportTargets {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub buffers: Vec<wgpu::Buffer>,
+    pub padded_bytes_per_row: u32,
+    pub height: u32,
 }
 
 impl Renderer {
@@ -1110,8 +1114,8 @@ impl Renderer {
             note_pipeline, note_bind_groups, note_tex_size, note_tex_alpha, note_tex_blue, note_buffer, note_capacity: INITIAL_NOTE_CAPACITY, note_vertices: Vec::new(), note_sprites: Vec::new(), hit_frame_count,
             font, glyphs: HashMap::new(), ui_images, atlas_data, atlas_x: atlas_cursor.0, atlas_y: atlas_cursor.1, atlas_row_h: atlas_cursor.2, atlas_dirty: true,
             text_atlas_tex, text_bg, text_pipeline, text_buffer, text_capacity: INITIAL_NOTE_CAPACITY, text_vertices: Vec::new(), top_text_buffer, top_text_capacity: INITIAL_NOTE_CAPACITY, top_text_vertices: Vec::new(), static_top_text: None,
-            export_rt: None, export_buffers: [None, None], export_submissions: [None, None], export_padded_bytes_per_row: 0, export_size: [0, 0],
-            stat_poll_ms: 0.0, stat_copy_ms: 0.0, stat_frames: 0, stat_prepare_ms: 0.0, stat_encode_ms: 0.0, stat_copycmd_ms: 0.0, stat_finish_ms: 0.0, stat_submit_ms: 0.0,
+            export_rt: None, export_buffers: std::array::from_fn(|_| None), export_padded_bytes_per_row: 0, export_size: [0, 0],
+            stat_prepare_ms: 0.0, stat_encode_ms: 0.0, stat_copycmd_ms: 0.0, stat_finish_ms: 0.0, stat_submit_ms: 0.0,
         }
     }
 
@@ -1782,8 +1786,8 @@ impl Renderer {
     }
 
     /// 渲染一帧到离屏导出纹理并拷贝到第 `slot` 个回读缓冲（供视频导出），不触碰窗口交换链。
-    /// 只提交、不等待；随后用 [`Self::read_export`] 读取**上一帧**的缓冲即可重叠 GPU/CPU。
-    pub fn render_export(&mut self, slot: usize) {
+    /// 只提交、不等待，返回提交序号；由写盘线程 `map` 后直接写管道（零拷贝）。
+    pub fn render_export(&mut self, slot: usize) -> wgpu::SubmissionIndex {
         let t0 = Instant::now();
         let (block_count, line_count) = self.prepare_frame();
         let t1 = Instant::now();
@@ -1806,44 +1810,28 @@ impl Renderer {
         let t2b = Instant::now();
         let idx = self.queue.submit(std::iter::once(cmd));
         let t3 = Instant::now();
-        self.export_submissions[slot] = Some(idx);
         self.stat_prepare_ms += (t1 - t0).as_secs_f64() * 1000.0;
         self.stat_encode_ms += (t2 - t1).as_secs_f64() * 1000.0;
         self.stat_copycmd_ms += (t2a - t2).as_secs_f64() * 1000.0;
         self.stat_finish_ms += (t2b - t2a).as_secs_f64() * 1000.0;
         self.stat_submit_ms += (t3 - t2b).as_secs_f64() * 1000.0;
+        idx
     }
 
-    /// 读取第 `slot` 个回读缓冲的结果（等待其对应提交完成），**整块**写入 `out`。
-    /// `out` 保留 `copy_texture_to_buffer` 的 256 字节行填充（每行 `padded/4` 像素），
-    /// 交给 ffmpeg 用 `crop` 裁回原宽：避免逐行剥离 padding 的 CPU 拷贝。
-    pub fn read_export_into(&mut self, slot: usize, out: &mut Vec<u8>) {
-        let buffer = self.export_buffers[slot].as_ref().unwrap();
-        let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let t0 = Instant::now();
-        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-        // 只等待这一帧的提交，不阻塞后续已提交帧的 GPU 执行。
-        let submission = self.export_submissions[slot].take();
-        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None });
-        let _ = rx.recv();
-        let t1 = Instant::now();
-        let h = self.export_size[1] as usize;
-        let padded = self.export_padded_bytes_per_row as usize;
-        let len = padded * h;
-        if out.len() != len {
-            out.resize(len, 0);
+    /// 准备导出回读资源（需先 `set_render_size`），返回可跨线程使用的句柄。
+    pub fn export_targets(&mut self) -> ExportTargets {
+        self.ensure_export();
+        ExportTargets {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            buffers: self
+                .export_buffers
+                .iter()
+                .map(|b| b.as_ref().unwrap().clone())
+                .collect(),
+            padded_bytes_per_row: self.export_padded_bytes_per_row,
+            height: self.export_size[1],
         }
-        {
-            let data = slice.get_mapped_range().unwrap();
-            // 整块拷贝（含每行尾部的 padding），单次 memcpy 而非 h 次小拷贝。
-            out.copy_from_slice(&data[..len]);
-        }
-        buffer.unmap();
-        let t2 = Instant::now();
-        self.stat_poll_ms += (t1 - t0).as_secs_f64() * 1000.0;
-        self.stat_copy_ms += (t2 - t1).as_secs_f64() * 1000.0;
-        self.stat_frames += 1;
     }
 
     /// 确保离屏导出纹理/回读缓冲与当前尺寸一致。
@@ -1863,8 +1851,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
         self.export_rt = Some((tex, view));
-        self.export_buffers = [Some(make("export readback 0")), Some(make("export readback 1"))];
-        self.export_submissions = [None, None];
+        self.export_buffers = std::array::from_fn(|i| Some(make(&format!("export readback {i}"))));
         self.export_padded_bytes_per_row = padded;
         self.export_size = [w, h];
     }
