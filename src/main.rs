@@ -153,7 +153,7 @@ ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
     --chart <路径>          谱面 JSON 文件（等价于直接给出位置参数）
     --music <路径>          音乐文件（默认自动查找谱面目录下的 Music.*）
     --output, --out <路径>  导出视频的输出路径（仅 --recorder 有效）
-    --ffmpeg <路径>         ffmpeg 可执行文件路径
+    --ffmpeg <路径>         ffmpeg 路径（省略时自动查运行目录/可执行目录/PATH）
     --frames <数量>         最多导出的帧数（仅 --recorder 有效）
     -h, --help              显示本帮助
 
@@ -346,7 +346,15 @@ fn main() {
 
     // 路径参数同时支持绝对路径与相对路径；相对路径按当前工作目录补全。
     let chart_path = resolve_path(&opts.chart.take().unwrap_or_else(|| CHART_PATH.to_owned()));
-    let ffmpeg_arg = opts.ffmpeg.take().map(|p| resolve_path(&p));
+    let ffmpeg_arg = opts.ffmpeg.take().map(|p| {
+        // 裸命令名（无目录分隔符，如 `ffmpeg`）交给 export 在 PATH 中解析；
+        // 含路径的仍按当前工作目录补全为绝对路径。
+        if Path::new(&p).components().count() <= 1 {
+            p
+        } else {
+            resolve_path(&p)
+        }
+    });
     let output_arg = opts.output.take().map(|p| resolve_path(&p));
 
     // 提前校验文件/目录是否存在，给出可读提示而不是读取时 panic。
@@ -355,7 +363,8 @@ fn main() {
         std::process::exit(1);
     }
     if let Some(f) = &ffmpeg_arg {
-        if !Path::new(f).is_file() {
+        let bare = Path::new(f).components().count() <= 1;
+        if !bare && !Path::new(f).is_file() {
             eprintln!("--ffmpeg 指定的文件不存在：{f}");
             std::process::exit(1);
         }

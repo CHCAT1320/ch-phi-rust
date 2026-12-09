@@ -29,7 +29,28 @@ const SFX_RATE: u32 = 44100;
 const PROGRESS_W: u32 = 960;
 const PROGRESS_H: u32 = 540;
 
-/// 在运行目录/可执行文件目录查找 ffmpeg。
+/// 在 `PATH` 环境变量中查找可执行文件（Windows 会自动补 `.exe`）。
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(name).extension().is_none() {
+                let cand = dir.join(format!("{name}.exe"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 在运行目录/可执行文件目录/`PATH` 查找 ffmpeg。
 pub fn available_ffmpeg() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from("ffmpeg.exe"), PathBuf::from("ffmpeg")];
     if let Ok(exe) = std::env::current_exe() {
@@ -38,7 +59,12 @@ pub fn available_ffmpeg() -> Option<PathBuf> {
             candidates.push(dir.join("ffmpeg"));
         }
     }
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    // 最后再查 PATH（`std::env::consts::EXE_SUFFIX`：Windows 为 ".exe"，其它平台为空）。
+    let exe_name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    find_in_path(&exe_name)
 }
 
 /// 推导输出视频路径：以谱面所在目录名命名，放在当前目录。
@@ -84,10 +110,25 @@ pub fn run(
 ) {
     let ffmpeg = match ffmpeg_arg {
         Some(p) if p.is_file() => p,
-        _ => match available_ffmpeg() {
+        Some(p) => {
+            // 允许 `--ffmpeg ffmpeg` 这种裸命令名：按文件名在 PATH 中查找。
+            let resolved = if p.components().count() == 1 {
+                p.file_name().and_then(|s| s.to_str()).and_then(find_in_path)
+            } else {
+                None
+            };
+            match resolved {
+                Some(found) => found,
+                None => {
+                    eprintln!("未找到 ffmpeg：{}（已查 PATH；可用 --ffmpeg 指定路径）。已取消导出。", p.display());
+                    return;
+                }
+            }
+        }
+        None => match available_ffmpeg() {
             Some(p) => p,
             None => {
-                eprintln!("未找到 ffmpeg.exe（可用 --ffmpeg 指定路径）。已取消导出。");
+                eprintln!("未找到 ffmpeg（已查运行目录、可执行文件目录与 PATH；可用 --ffmpeg 指定路径）。已取消导出。");
                 return;
             }
         },
