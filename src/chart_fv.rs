@@ -19,6 +19,103 @@ pub struct Chart {
     pub block_area_list: Vec<BlockArea>,
 }
 
+impl Chart {
+    /// 语义校验：结构解析成功后，拦截明显无效/不支持的谱面，返回可读错误。
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.format_version, 1 | 2 | 3) {
+            return Err(format!(
+                "不支持的 formatVersion：{}（仅支持 1/2/3）",
+                self.format_version
+            ));
+        }
+        if !self.offset.is_finite() {
+            return Err(format!("offset 无效：{}", self.offset));
+        }
+        if self.judge_line_list.is_empty() {
+            return Err("judgeLineList 为空".to_string());
+        }
+
+        for (i, line) in self.judge_line_list.iter().enumerate() {
+            if !line.bpm.is_finite() || line.bpm <= 0.0 {
+                return Err(format!("第 {i} 条判定线 bpm 无效：{}", line.bpm));
+            }
+
+            for (side, notes) in [
+                ("notesAbove", &line.notes_above),
+                ("notesBelow", &line.notes_below),
+            ] {
+                for (j, n) in notes.iter().enumerate() {
+                    if !matches!(n.note_type, 1..=4) {
+                        return Err(format!(
+                            "第 {i} 条判定线 {side}[{j}] 的音符类型无效：{}（应为 1~4）",
+                            n.note_type
+                        ));
+                    }
+                    if !(n.time.is_finite()
+                        && n.position_x.is_finite()
+                        && n.hold_time.is_finite()
+                        && n.speed.is_finite()
+                        && n.floor_position.is_finite())
+                    {
+                        return Err(format!(
+                            "第 {i} 条判定线 {side}[{j}] 含 NaN/Inf 数值"
+                        ));
+                    }
+                    if n.note_type == 3 && n.hold_time < 0.0 {
+                        return Err(format!(
+                            "第 {i} 条判定线 {side}[{j}] 的 Hold holdTime 为负：{}",
+                            n.hold_time
+                        ));
+                    }
+                }
+            }
+
+            for (j, e) in line.speed_events.iter().enumerate() {
+                if !e.start_time.is_finite() || !e.value.is_finite() {
+                    return Err(format!("第 {i} 条判定线 speedEvents[{j}] 含 NaN/Inf 数值"));
+                }
+            }
+            for (j, e) in line.judge_line_move_events.iter().enumerate() {
+                if !(e.start_time.is_finite()
+                    && e.end_time.is_finite()
+                    && e.start.is_finite()
+                    && e.end.is_finite()
+                    && e.start2.is_finite()
+                    && e.end2.is_finite())
+                {
+                    return Err(format!(
+                        "第 {i} 条判定线 judgeLineMoveEvents[{j}] 含 NaN/Inf 数值"
+                    ));
+                }
+            }
+            for (j, e) in line.judge_line_rotate_events.iter().enumerate() {
+                if !(e.start_time.is_finite()
+                    && e.end_time.is_finite()
+                    && e.start.is_finite()
+                    && e.end.is_finite())
+                {
+                    return Err(format!(
+                        "第 {i} 条判定线 judgeLineRotateEvents[{j}] 含 NaN/Inf 数值"
+                    ));
+                }
+            }
+            for (j, e) in line.judge_line_disappear_events.iter().enumerate() {
+                if !(e.start_time.is_finite()
+                    && e.end_time.is_finite()
+                    && e.start.is_finite()
+                    && e.end.is_finite())
+                {
+                    return Err(format!(
+                        "第 {i} 条判定线 judgeLineDisappearEvents[{j}] 含 NaN/Inf 数值"
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// 一条判定线及其所有事件与音符。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -404,6 +404,10 @@ fn main() {
         eprintln!("解析谱面失败：{chart_path}（{e}）");
         std::process::exit(1);
     });
+    if let Err(msg) = chart.validate() {
+        eprintln!("解析谱面失败：{chart_path}（{msg}）");
+        std::process::exit(1);
+    }
     let format_version = chart.format_version;
     // formatVersion=2 编辑器谱面：先把缓动事件采样为线性事件、修正 Hold 头速度
     render_chart::adapt_format_v2(&mut chart);
