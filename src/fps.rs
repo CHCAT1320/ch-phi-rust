@@ -1,23 +1,24 @@
 //! 简单的帧率统计。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// 帧率统计器（指数滑动平均，读数更平稳）。
+/// 帧率统计器：按固定时间窗计算真实帧数/秒（不再是 `1/dt` 的指数平均，
+/// 后者在帧时间波动时会明显高估）。
 pub struct Fps {
-    /// 上一次记录的时间点。
-    last: Instant,
-    /// 当前帧率（每秒帧数）。
+    /// 当前统计窗口的起点。
+    window_start: Instant,
+    /// 本窗口内已记录的帧数。
+    frames: u32,
+    /// 最近一个完整窗口的帧率（每秒帧数）。
     value: f32,
-    /// 是否已完成第一次采样。
-    initialized: bool,
 }
 
 impl Default for Fps {
     fn default() -> Self {
         Self {
-            last: Instant::now(),
+            window_start: Instant::now(),
+            frames: 0,
             value: 0.0,
-            initialized: false,
         }
     }
 }
@@ -30,26 +31,17 @@ impl Fps {
 
     /// 记录一帧并更新帧率；每帧调用一次。
     pub fn tick(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32();
-        self.last = now;
-
-        if dt <= 0.0 {
-            return;
-        }
-
-        let instant = 1.0 / dt;
-        if self.initialized {
-            // 指数平滑，避免数字剧烈跳动
-            const SMOOTHING: f32 = 0.1;
-            self.value += (instant - self.value) * SMOOTHING;
-        } else {
-            self.value = instant;
-            self.initialized = true;
+        self.frames += 1;
+        const WINDOW: Duration = Duration::from_millis(500);
+        let elapsed = self.window_start.elapsed();
+        if elapsed >= WINDOW {
+            self.value = self.frames as f32 / elapsed.as_secs_f32();
+            self.frames = 0;
+            self.window_start = Instant::now();
         }
     }
 
-    /// 当前帧率（每秒帧数）。
+    /// 当前帧率（最近一个完整窗口的每秒帧数）。
     pub fn value(&self) -> f32 {
         self.value
     }

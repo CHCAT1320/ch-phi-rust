@@ -209,7 +209,20 @@ fn render_loop(
     renderer.set_vsync(vsync);
     // `--fps N`：按绝对时间轴对齐帧；`None`/0 表示不限制。
     let frame_dur = target_fps.map(|n| Duration::from_secs_f32(1.0 / n as f32));
+    let profile = std::env::var_os("CH_PHI_PROFILE").is_some();
+    let offscreen_bench = std::env::var_os("CH_PHI_BENCH").is_some();
+    // 不限帧且不是离屏基准时启用「批处理提交 + 呈现解耦」。
+    let batch_mode = frame_dur.is_none() && !offscreen_bench;
+    let mut bench_frames = 0u64;
+    // pos, block, chart, prep+record, acquire, submit, present（均为累计毫秒）
+    let mut pf = [0f64; 7];
+    let mut pframes = 0u64;
+    let mut prof_win = Instant::now();
     let mut last_report = Instant::now();
+    let mut in_flight: std::collections::VecDeque<wgpu::SubmissionIndex> = std::collections::VecDeque::new();
+    let mut batch_no = 0usize;
+    let mut last_present = Instant::now() - Duration::from_secs(1);
+    const PRESENT_INTERVAL: Duration = Duration::from_millis(8);
     let start = Instant::now();
     let initial = renderer.window_size();
     let mut last_size = [initial[0] as u32, initial[1] as u32];
@@ -226,40 +239,162 @@ fn render_loop(
             renderer.resize(size[0], size[1]);
         }
 
-        // 清屏
-        renderer.clear();
+        if batch_mode {
+            // 环形槽复用前，等待“两批之前”的提交完成（保持 CPU/GPU 重叠）。
+            while in_flight.len() >= 2 {
+                if let Some(old) = in_flight.pop_front() {
+                    renderer.wait_submission(old);
+                }
+            }
+            let base = (batch_no % 2) * crate::renderer::PLAY_BATCH;
+            let mut encoder = renderer.make_encoder();
+            let mut targets: Vec<crate::renderer::PlayTarget> = Vec::with_capacity(crate::renderer::PLAY_BATCH);
+            let mut presented = false;
+            for i in 0..crate::renderer::PLAY_BATCH {
+                let slot = base + i;
+                let want_present = i + 1 == crate::renderer::PLAY_BATCH
+                    && last_present.elapsed() >= PRESENT_INTERVAL;
+                let ta0 = Instant::now();
+                let mut target = renderer.acquire_play_target(want_present);
+                if target.is_none() {
+                    target = renderer.acquire_play_target(false);
+                }
+                let Some(target) = target else { continue };
+                let ta1 = Instant::now();
 
-        // 视口与坐标系（原点在窗口中心，y 轴向上）
-        let size = renderer.window_size();
-        renderer.set_viewport(size, Fit::Contain);
-        renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
+                renderer.clear();
+                let size = renderer.window_size();
+                renderer.set_viewport(size, Fit::Contain);
+                renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
 
-        // 按当前播放时间绘制块与谱面判定线
-        let chart_time = music.position() - chart.offset;
-        let shader_time = start.elapsed().as_secs_f32();
-        render_block::render(&mut renderer, &chart.block_area_list, chart_time, shader_time);
-        render_chart::render(&mut renderer, &chart, &mut runtime, music.position());
+                let tp0 = Instant::now();
+                let music_pos = music.position();
+                let tp1 = Instant::now();
+                let chart_time = music_pos - chart.offset;
+                let shader_time = start.elapsed().as_secs_f32();
+                let tb0 = Instant::now();
+                render_block::render(&mut renderer, &chart.block_area_list, chart_time, shader_time);
+                let tb1 = Instant::now();
+                let tc0 = Instant::now();
+                render_chart::render(&mut renderer, &chart, &mut runtime, music_pos);
+                let tc1 = Instant::now();
 
-        // `--size < 1` 时用绿色矩形标出缩放后的游戏画面区域（与导出模式一致）。
-        if render_scale < 1.0 {
-            let sc = render_scale;
-            let green = [0.30, 0.85, 0.42, 1.0];
-            let th = 4.0;
-            let tw = 2.0 * th / size[0];
-            let thh = 2.0 * th / size[1];
-            renderer.draw_rect_ndc([0.0, sc - thh / 2.0], [2.0 * sc, thh], green);
-            renderer.draw_rect_ndc([0.0, -sc + thh / 2.0], [2.0 * sc, thh], green);
-            renderer.draw_rect_ndc([-sc + tw / 2.0, 0.0], [tw, 2.0 * sc], green);
-            renderer.draw_rect_ndc([sc - tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+                if render_scale < 1.0 {
+                    let sc = render_scale;
+                    let green = [0.30, 0.85, 0.42, 1.0];
+                    let th = 4.0;
+                    let tw = 2.0 * th / size[0];
+                    let thh = 2.0 * th / size[1];
+                    renderer.draw_rect_ndc([0.0, sc - thh / 2.0], [2.0 * sc, thh], green);
+                    renderer.draw_rect_ndc([0.0, -sc + thh / 2.0], [2.0 * sc, thh], green);
+                    renderer.draw_rect_ndc([-sc + tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+                    renderer.draw_rect_ndc([sc - tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+                }
+
+                let tpr0 = Instant::now();
+                let (block_count, line_count) = renderer.prepare_slot(slot);
+                renderer.record_slot(&mut encoder, &target.view, slot, block_count, line_count);
+                let tpr1 = Instant::now();
+
+                if profile {
+                    pf[0] += (tp1 - tp0).as_secs_f64() * 1000.0;
+                    pf[1] += (tb1 - tb0).as_secs_f64() * 1000.0;
+                    pf[2] += (tc1 - tc0).as_secs_f64() * 1000.0;
+                    pf[3] += (tpr1 - tpr0).as_secs_f64() * 1000.0;
+                    pf[4] += (ta1 - ta0).as_secs_f64() * 1000.0;
+                    pframes += 1;
+                }
+                presented |= target.is_surface();
+                targets.push(target);
+            }
+
+            let ts0 = Instant::now();
+            let sub = renderer.submit_batch(encoder);
+            let ts1 = Instant::now();
+            let tp0 = Instant::now();
+            for target in targets {
+                renderer.present_target(target);
+            }
+            let tp1 = Instant::now();
+            if profile {
+                pf[5] += (ts1 - ts0).as_secs_f64() * 1000.0;
+                pf[6] += (tp1 - tp0).as_secs_f64() * 1000.0;
+            }
+            if presented {
+                last_present = Instant::now();
+            }
+            in_flight.push_back(sub);
+            renderer.reap();
+            batch_no += 1;
+            renderer.tick_frames(crate::renderer::PLAY_BATCH as u32);
+        } else {
+            // 旧单帧路径：限帧播放或离屏基准。
+            renderer.clear();
+            let size = renderer.window_size();
+            renderer.set_viewport(size, Fit::Contain);
+            renderer.set_coordinate_system([size[0] / 2.0, size[1] / 2.0], true);
+
+            let tp0 = Instant::now();
+            let music_pos = music.position();
+            let tp1 = Instant::now();
+            let chart_time = music_pos - chart.offset;
+            let shader_time = start.elapsed().as_secs_f32();
+            let tb0 = Instant::now();
+            render_block::render(&mut renderer, &chart.block_area_list, chart_time, shader_time);
+            let tb1 = Instant::now();
+            let tc0 = Instant::now();
+            render_chart::render(&mut renderer, &chart, &mut runtime, music_pos);
+            let tc1 = Instant::now();
+
+            if render_scale < 1.0 {
+                let sc = render_scale;
+                let green = [0.30, 0.85, 0.42, 1.0];
+                let th = 4.0;
+                let tw = 2.0 * th / size[0];
+                let thh = 2.0 * th / size[1];
+                renderer.draw_rect_ndc([0.0, sc - thh / 2.0], [2.0 * sc, thh], green);
+                renderer.draw_rect_ndc([0.0, -sc + thh / 2.0], [2.0 * sc, thh], green);
+                renderer.draw_rect_ndc([-sc + tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+                renderer.draw_rect_ndc([sc - tw / 2.0, 0.0], [tw, 2.0 * sc], green);
+            }
+
+            let tr0 = Instant::now();
+            if offscreen_bench {
+                renderer.render_offscreen();
+                renderer.tick_frames(1);
+                bench_frames += 1;
+                if bench_frames % 16 == 15 {
+                    renderer.wait_idle();
+                }
+            } else {
+                renderer.render();
+            }
+            let tr1 = Instant::now();
+
+            if profile {
+                pf[0] += (tp1 - tp0).as_secs_f64() * 1000.0;
+                pf[1] += (tb1 - tb0).as_secs_f64() * 1000.0;
+                pf[2] += (tc1 - tc0).as_secs_f64() * 1000.0;
+                pf[3] += (tr1 - tr0).as_secs_f64() * 1000.0;
+                pframes += 1;
+            }
         }
-
-        // 渲染上屏
-        renderer.render();
 
         // 每秒打印一次状态
         if last_report.elapsed().as_secs_f32() >= 1.0 {
             last_report = Instant::now();
             println!("time: {:.2}s, fps: {:.1}", music.position(), renderer.fps());
+            if profile && pframes > 0 {
+                let n = pframes as f64;
+                let secs = prof_win.elapsed().as_secs_f64();
+                prof_win = Instant::now();
+                println!(
+                    "[profile] 实测 {:.1} fps；帧均：pos={:.3} block={:.3} chart={:.3} 准备+录制={:.3} 取目标={:.3} 提交={:.3} 呈现={:.3}ms",
+                    n / secs, pf[0] / n, pf[1] / n, pf[2] / n, pf[3] / n, pf[4] / n, pf[5] / n, pf[6] / n
+                );
+                pf = [0f64; 7];
+                pframes = 0;
+            }
         }
 
         // 帧步进：有限帧率时按截止时间 sleep + 自旋；不限帧时让出线程。
@@ -279,7 +414,14 @@ fn render_loop(
                     }
                 }
             }
-            None => std::thread::yield_now(),
+            None => {
+                // 不限帧：先短暂自旋避开调度器往返，再让出线程（避免长期占满一个核）。
+                let until = Instant::now() + Duration::from_micros(20);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                std::thread::yield_now();
+            }
         }
     }
 }

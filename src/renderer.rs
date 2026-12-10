@@ -14,6 +14,15 @@ const INITIAL_BLOCK_CAPACITY: usize = 6;
 /// 音符顶点初始容量（每音符 2 个三角形 = 6 顶点）。
 const INITIAL_NOTE_CAPACITY: usize = 6;
 
+/// 播放模式的批大小：一次提交内最多容纳这么多帧。
+pub const PLAY_BATCH: usize = 4;
+
+/// 播放模式的环形帧槽数量（2 批在飞：当前批 + 上一批）。
+pub const PLAY_SLOTS: usize = PLAY_BATCH * 2;
+
+/// block uniform 每槽的字节跨度（≥ 结构体大小，且满足 256 字节对齐）。
+const BLOCK_UNIFORM_STRIDE: u64 = 512;
+
 /// 文本/UI 图集尺寸（RGBA8，字体字形与 UI 图片共用）。
 const TEXT_ATLAS_SIZE: u32 = 1024;
 /// 字体资源键（内嵌 `assets/ui/Phigros.ttf`）。
@@ -734,9 +743,15 @@ pub struct Renderer {
     glow_final_bg: wgpu::BindGroup,
     disabled_bg: wgpu::BindGroup,
     ready_bg: wgpu::BindGroup,
+    /// ready 的零 compose 变体：本帧没有 disabled 块时用它。
+    ready_bg_zero: wgpu::BindGroup,
     active_bg: wgpu::BindGroup,
+    /// active 的零覆盖变体：本帧没有 ready 块时用它（避免采样到上一帧的残留）。
+    active_bg_zero: wgpu::BindGroup,
     scene_bg: wgpu::BindGroup,
     copy_bg: wgpu::BindGroup,
+    /// 1×1 全零纹理（RG8），供“本帧无该阶段”时绑定。
+    zero_view: wgpu::TextureView,
     bg_bg: wgpu::BindGroup,
     overlay_bg_a: wgpu::BindGroup,
     overlay_bg_b: wgpu::BindGroup,
@@ -748,6 +763,10 @@ pub struct Renderer {
     rt_sampler: wgpu::Sampler,
     /// 场景色专用采样器：active 位移后的 UV 可能越界，越界时夹到边缘（不 wrap）。
     scene_sampler: wgpu::Sampler,
+    /// 播放模式的离屏目标（未 present 的帧渲染到这里）。
+    play_rt: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// 离屏目标的尺寸。
+    play_size: [u32; 2],
     disp_sampler: wgpu::Sampler,
     spark_sampler: wgpu::Sampler,
     effect_sampler: wgpu::Sampler,
@@ -857,6 +876,10 @@ pub struct Renderer {
     pub stat_finish_ms: f64,
     /// 性能统计：`render_export` 中 `queue.submit` 累计毫秒。
     pub stat_submit_ms: f64,
+    /// 性能统计：播放路径中 `surface.get_current_texture` 累计毫秒。
+    pub stat_acquire_ms: f64,
+    /// 性能统计：播放路径中 `queue.present` 累计毫秒。
+    pub stat_present_ms: f64,
 }
 
 /// 导出回读资源（跨线程）：写盘线程用它等待提交、map 缓冲并直接写管道。
@@ -868,13 +891,32 @@ pub struct ExportTargets {
     pub height: u32,
 }
 
+/// 播放模式的一帧渲染目标：交换链图像（需要 present）或离屏纹理。
+pub struct PlayTarget {
+    pub view: wgpu::TextureView,
+    surface: Option<wgpu::SurfaceTexture>,
+}
+
+impl PlayTarget {
+    pub fn is_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+}
+
 impl Renderer {
     pub fn new(window: Arc<Window>, bg_path: Option<String>, msaa: u32) -> Self {
-        // 只启用设备普遍支持的采样数；默认 4×（可用 `--msaa` 降到 1/2 提升性能）。
-        let msaa = if msaa <= 1 { 1 } else if msaa <= 2 { 2 } else { MSAA_SAMPLES };
-        let instance = wgpu::Instance::default();
+        // 只启用 WebGPU 保证支持的采样数：1 或 4。`--msaa 2` 视为 1（2× 需要
+        // TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES，设备默认未开启，会在建管线时报错）。
+        let requested_msaa = if msaa <= 2 { 1 } else { MSAA_SAMPLES };
+        if msaa == 2 {
+            eprintln!("提示：2× MSAA 需要设备特性支持，默认回退到 1×（可用 --msaa 4 恢复抗锯齿）");
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance.create_surface(window.clone()).unwrap();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() })).unwrap();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), ..Default::default() })).unwrap();
+        if std::env::var_os("CH_PHI_PROFILE").is_some() {
+            eprintln!("GPU: {:?}", adapter.get_info());
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("device"), ..Default::default() })).unwrap();
 
         let size = window.inner_size();
@@ -885,11 +927,24 @@ impl Renderer {
         if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
             config.format = f;
         }
+        // 部分设备/格式不支持 2× MSAA（WebGPU 只保证 1/4）；不支持则回退到 1。
+        let mut msaa = requested_msaa;
+        if msaa > 1 {
+            let supported = |fmt| adapter.get_texture_format_features(fmt).flags.sample_count_supported(msaa);
+            if !(supported(config.format) && supported(MASK_FORMAT) && supported(MASK2_FORMAT)) {
+                eprintln!("MSAA {msaa}× 不受设备/格式支持，已回退到 1×");
+                msaa = 1;
+            }
+        }
+        // 仅供性能评估：调整交换链允许的未完成帧数（越大越不容易在 acquire 处等待）。
+        if let Some(v) = std::env::var_os("CH_PHI_LATENCY").and_then(|s| s.to_str().and_then(|s| s.parse::<u32>().ok())) {
+            config.desired_maximum_frame_latency = v.max(1);
+        }
         surface.configure(&device, &config);
 
         let pipeline = build_line_pipeline(&device, config.format, msaa);
-        let vertex_buffer = create_vertex_buffer(&device, INITIAL_VERTEX_CAPACITY);
-        let block_vertex_buffer = create_block_vertex_buffer(&device, INITIAL_BLOCK_CAPACITY);
+        let vertex_buffer = create_vertex_buffer(&device, INITIAL_VERTEX_CAPACITY * PLAY_SLOTS);
+        let block_vertex_buffer = create_block_vertex_buffer(&device, INITIAL_BLOCK_CAPACITY * PLAY_SLOTS);
 
         // 贴图 colorSpace（`materials.md` §1）：`Block`(16)/`BlockNoise1`(30) 标记为 sRGB，
         // `PointNoise`(17) 为 Linear。但本渲染器整体工作在 **Gamma 空间**（非 sRGB 目标、材质色
@@ -919,6 +974,21 @@ impl Renderer {
         let scene_sampler = make_sampler(&device, "scene sampler", wgpu::AddressMode::ClampToEdge);
         let disp_sampler = make_sampler(&device, "disp sampler", wgpu::AddressMode::MirrorRepeat);
         let spark_sampler = make_sampler(&device, "spark sampler", wgpu::AddressMode::Repeat);
+        // 1×1 全零遮罩：本帧没有 ready 块时绑定给 active，避免读到上一帧残留。
+        let zero_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zero mask"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: MASK2_FORMAT, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            zero_tex.as_image_copy(),
+            &[0u8; 256],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let zero_view = zero_tex.create_view(&wgpu::TextureViewDescriptor::default());
         // effectRT 是 13 张 RT 中唯一的 Bilinear（其余含所有块遮罩均为 Point）
         let effect_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("effect sampler"),
@@ -926,7 +996,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let block_uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("block uniform"), size: std::mem::size_of::<BlockUniform>() as wgpu::BufferAddress, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let block_uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("block uniform"), size: BLOCK_UNIFORM_STRIDE * PLAY_SLOTS as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         // 音符贴图（普通 + HL 高亮）、采样器、绑定组与管线。
         let note_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -958,7 +1028,7 @@ impl Renderer {
         let spark_view = solid_texture(&device, &queue, [255, 255, 255, 255]);
         note_bind_groups.push(bg_note(&device, &note_bgl, &spark_view, &note_sampler));
         let note_pipeline = build_note_pipeline(&device, config.format, msaa, &note_bgl);
-        let note_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY);
+        let note_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY * PLAY_SLOTS);
 
         // ---- 文本/UI 图集（字形与 UI 图片共用，绘制在最终合成之上）----
         let font = FontRef::try_from_slice(crate::embedded::expect(FONT_KEY)).expect("解析字体失败");
@@ -1018,8 +1088,8 @@ impl Renderer {
         });
         let text_bg = bg_note(&device, &note_bgl, &text_atlas_view, &text_sampler);
         let text_pipeline = build_note_pipeline(&device, config.format, 1, &note_bgl);
-        let text_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY);
-        let top_text_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY);
+        let text_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY * PLAY_SLOTS);
+        let top_text_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY * PLAY_SLOTS);
 
         let all = wgpu::ColorWrites::ALL;
         // Unlit/BlockSprite 固定状态：Blend SrcAlpha, One（加性）
@@ -1091,7 +1161,9 @@ impl Renderer {
         let glow_final_bg = bg_glow_final(&device, &block_uniform, &ping_a.1, &rt_sampler);
         let disabled_bg = bg_disabled(&device, &block_uniform, &rt_composed_disabled.1, &disp_tex.view, &spark_tex.view, &rt_sampler, &disp_sampler, &spark_sampler);
         let ready_bg = bg_ready(&device, &block_uniform, &rt_ready_normal.1, &rt_ready_subtract.1, &rt_composed_disabled.1, &rt_sampler);
+        let ready_bg_zero = bg_ready(&device, &block_uniform, &rt_ready_normal.1, &rt_ready_subtract.1, &zero_view, &rt_sampler);
         let active_bg = bg_active(&device, &block_uniform, &rt_composed_enabled.1, &rt_effect.1, &rt_ready_out.1, &disp_tex.view, &spark_tex.view, &rt_scene.1, &scene_sampler, &rt_sampler, &disp_sampler, &spark_sampler, &effect_sampler);
+        let active_bg_zero = bg_active(&device, &block_uniform, &rt_composed_enabled.1, &rt_effect.1, &zero_view, &disp_tex.view, &spark_tex.view, &rt_scene.1, &scene_sampler, &rt_sampler, &disp_sampler, &spark_sampler, &effect_sampler);
         let scene_bg = bg_scene(&device, &rt_scene_full.1, &rt_subtract.1, &rt_sampler);
         let copy_bg = bg_copy(&device, &rt_scene_full.1, &rt_sampler);
         let bg_bg = bg_copy(&device, &bg_view, &bg_sampler);
@@ -1109,8 +1181,9 @@ impl Renderer {
             surface, device, queue, config,
             pipeline, vertex_buffer, vertex_capacity: INITIAL_VERTEX_CAPACITY,
             sprite_pipeline, sprite_pipeline_rg8, compose1_pipeline, compose2_pipeline, edge_pipeline, glow_pipeline, glow_final_pipeline, subtract_pipeline, subtract_pipeline_rg8, disabled_pipeline, ready_pipeline, active_pipeline, scene_pipeline, copy_pipeline, overlay_pipeline,
-            sprite_bg, compose1_bg, compose2_bg, edge_bg, glow_bgs, glow_final_bg, disabled_bg, ready_bg, active_bg, scene_bg, copy_bg, bg_bg, overlay_bg_a, overlay_bg_b,
+            sprite_bg, compose1_bg, compose2_bg, edge_bg, glow_bgs, glow_final_bg, disabled_bg, ready_bg, ready_bg_zero, active_bg, active_bg_zero, scene_bg, copy_bg, zero_view, bg_bg, overlay_bg_a, overlay_bg_b,
             block_vertex_buffer, block_capacity: INITIAL_BLOCK_CAPACITY, block_uniform, glow_configs, rt_sampler, scene_sampler, disp_sampler, spark_sampler, effect_sampler,
+            play_rt: None, play_size: [0, 0],
             disp_view: disp_tex.view, spark_view: spark_tex.view,
             rt_normal, rt_subtract, rt_disabled_normal, rt_disabled_subtract, rt_ready_normal, rt_ready_subtract, rt_ready_out, rt_composed_enabled, rt_composed_disabled, rt_effect, ping_a, ping_b, rt_scene_full, rt_scene, mask_msaa, scene_full_msaa,
             block_time: 0.0, size: surface_size, render_size: surface_size, render_scale: 1.0, design, fit: Fit::default(), origin: [0.0, 0.0], y_up: false, ctm: Affine2::IDENTITY, transform_stack: Vec::new(), fps: Fps::new(), vsync, msaa,
@@ -1121,6 +1194,7 @@ impl Renderer {
             text_atlas_tex, text_bg, text_pipeline, text_buffer, text_capacity: INITIAL_NOTE_CAPACITY, text_vertices: Vec::new(), top_text_buffer, top_text_capacity: INITIAL_NOTE_CAPACITY, top_text_vertices: Vec::new(), static_top_text: None,
             export_rt: None, export_buffers: std::array::from_fn(|_| None), export_padded_bytes_per_row: 0, export_size: [0, 0],
             stat_prepare_ms: 0.0, stat_encode_ms: 0.0, stat_copycmd_ms: 0.0, stat_finish_ms: 0.0, stat_submit_ms: 0.0,
+            stat_acquire_ms: 0.0, stat_present_ms: 0.0,
         }
     }
 
@@ -1456,13 +1530,17 @@ impl Renderer {
         let gf = bg_glow_final(&self.device, &self.block_uniform, &self.ping_a.1, &self.rt_sampler);
         let db = bg_disabled(&self.device, &self.block_uniform, &self.rt_composed_disabled.1, &disp, &spark, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler);
         let rb = bg_ready(&self.device, &self.block_uniform, &self.rt_ready_normal.1, &self.rt_ready_subtract.1, &self.rt_composed_disabled.1, &self.rt_sampler);
+        let rbz = bg_ready(&self.device, &self.block_uniform, &self.rt_ready_normal.1, &self.rt_ready_subtract.1, &self.zero_view, &self.rt_sampler);
         let ab = bg_active(&self.device, &self.block_uniform, &self.rt_composed_enabled.1, &self.rt_effect.1, &self.rt_ready_out.1, &disp, &spark, &self.rt_scene.1, &self.scene_sampler, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler, &self.effect_sampler);
+        let abz = bg_active(&self.device, &self.block_uniform, &self.rt_composed_enabled.1, &self.rt_effect.1, &self.zero_view, &disp, &spark, &self.rt_scene.1, &self.scene_sampler, &self.rt_sampler, &self.disp_sampler, &self.spark_sampler, &self.effect_sampler);
         let sb = bg_scene(&self.device, &self.rt_scene_full.1, &self.rt_subtract.1, &self.rt_sampler);
         self.copy_bg = bg_copy(&self.device, &self.rt_scene_full.1, &self.rt_sampler);
         self.glow_final_bg = gf;
         self.disabled_bg = db;
         self.ready_bg = rb;
+        self.ready_bg_zero = rbz;
         self.active_bg = ab;
+        self.active_bg_zero = abz;
         self.scene_bg = sb;
     }
 
@@ -1496,23 +1574,137 @@ impl Renderer {
 
     pub fn render(&mut self) { self.render_impl(); }
 
+    /// 仅用于性能评估：等待队列中所有提交完成。
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
+
+    /// 取一帧播放目标：`present=true` 时获取交换链图像，否则用离屏纹理。
+    pub fn acquire_play_target(&mut self, present: bool) -> Option<PlayTarget> {
+        if present {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                    let view = f.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    Some(PlayTarget { view, surface: Some(f) })
+                }
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    self.surface.configure(&self.device, &self.config);
+                    None
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => None,
+            }
+        } else {
+            let size = [self.size[0] as u32, self.size[1] as u32];
+            if self.play_rt.is_none() || self.play_size != size {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("play offscreen"),
+                    size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self.play_rt = Some((tex, view));
+                self.play_size = size;
+            }
+            let view = self.play_rt.as_ref().unwrap().1.clone();
+            Some(PlayTarget { view, surface: None })
+        }
+    }
+
+    /// 批处理用的命令编码器。
+    pub fn make_encoder(&self) -> wgpu::CommandEncoder {
+        self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("play batch") })
+    }
+
+    /// 把当前帧的顶点/Uniform/文本写入指定环形槽，返回 `(块顶点数, 线段顶点数)`。
+    pub fn prepare_slot(&mut self, slot: usize) -> (u32, u32) {
+        self.prepare_frame(slot)
+    }
+
+    /// 把指定槽的绘制命令编码到 `encoder`，最终写入 `view`。
+    pub fn record_slot(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, slot: usize, block_count: u32, line_count: u32) {
+        self.encode_scene(encoder, view, block_count, line_count, slot);
+    }
+
+    /// 提交一批帧。
+    pub fn submit_batch(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+        self.queue.submit(std::iter::once(encoder.finish()))
+    }
+
+    /// 呈现交换链帧（离屏目标什么也不做）。
+    pub fn present_target(&self, target: PlayTarget) {
+        if let Some(frame) = target.surface {
+            self.queue.present(frame);
+        }
+    }
+
+    /// 等待指定提交完成（用于环形槽复用）。
+    pub fn wait_submission(&self, sub: wgpu::SubmissionIndex) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None });
+    }
+
+    /// 非阻塞回收已完成的提交。
+    pub fn reap(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// 按帧数推进 fps 统计（批处理时一次提交多帧）。
+    pub fn tick_frames(&mut self, n: u32) {
+        for _ in 0..n {
+            self.fps.tick();
+        }
+    }
+
+    /// 仅用于性能评估：渲染到离屏纹理并等待 GPU 完成，不做 surface acquire/present。
+    pub fn render_offscreen(&mut self) {
+        let (block_count, line_count) = self.prepare_frame(0);
+        self.ensure_export();
+        let view = self.export_rt.as_ref().unwrap().1.clone();
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench") });
+        self.encode_scene(&mut encoder, &view, block_count, line_count, 0);
+        let sub = self.queue.submit(std::iter::once(encoder.finish()));
+        // 流水线模式：不逐帧等待 GPU；偶尔非阻塞 poll 回收已完成提交。
+        let _ = sub;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     fn render_impl(&mut self) {
+        let t0 = Instant::now();
         self.fps.tick();
-        let (block_count, line_count) = self.prepare_frame();
+        let (block_count, line_count) = self.prepare_frame(0);
+        let t1 = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => { self.surface.configure(&self.device, &self.config); return; }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => return,
         };
+        let t2 = Instant::now();
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        self.encode_scene(&mut encoder, &view, block_count, line_count);
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.encode_scene(&mut encoder, &view, block_count, line_count, 0);
+        let t3 = Instant::now();
+        let cmd = encoder.finish();
+        let t4 = Instant::now();
+        self.queue.submit(std::iter::once(cmd));
+        let t5 = Instant::now();
         self.queue.present(frame);
+        let t6 = Instant::now();
+        self.stat_prepare_ms += (t1 - t0).as_secs_f64() * 1000.0;
+        self.stat_acquire_ms += (t2 - t1).as_secs_f64() * 1000.0;
+        self.stat_encode_ms += (t3 - t2).as_secs_f64() * 1000.0;
+        self.stat_finish_ms += (t4 - t3).as_secs_f64() * 1000.0;
+        self.stat_submit_ms += (t5 - t4).as_secs_f64() * 1000.0;
+        self.stat_present_ms += (t6 - t5).as_secs_f64() * 1000.0;
     }
 
     /// 构建本帧全部顶点/贴图上传，返回 `(块顶点数, 线段顶点数)`。
-    fn prepare_frame(&mut self) -> (u32, u32) {
+    fn prepare_frame(&mut self, slot: usize) -> (u32, u32) {
         let base = self.to_ndc();
 
         self.vertices.clear();
@@ -1555,16 +1747,21 @@ impl Renderer {
                 }
             }
             self.ensure_note_capacity(self.note_vertices.len());
-            self.queue.write_buffer(&self.note_buffer, 0, bytemuck::cast_slice(&self.note_vertices));
+            let off = slot_off(slot, self.note_capacity, std::mem::size_of::<NoteVertex>());
+            self.queue.write_buffer(&self.note_buffer, off, bytemuck::cast_slice(&self.note_vertices));
         }
 
         let line_count = self.vertices.len() as u32;
-        if line_count > 0 { self.ensure_vertex_capacity(self.vertices.len()); self.queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices)); }
+        if line_count > 0 {
+            self.ensure_vertex_capacity(self.vertices.len());
+            let off = slot_off(slot, self.vertex_capacity, std::mem::size_of::<Vertex>());
+            self.queue.write_buffer(&self.vertex_buffer, off, bytemuck::cast_slice(&self.vertices));
+        }
 
         let block_count: u32 = self.block_vertices.iter().map(|b| b.len() as u32).sum();
         if block_count > 0 {
             self.ensure_block_capacity(block_count as usize);
-            let mut byte_offset = 0u64;
+            let mut byte_offset = slot_off(slot, self.block_capacity, std::mem::size_of::<BlockVertex>());
             for bucket in &self.block_vertices {
                 if bucket.is_empty() { continue; }
                 self.queue.write_buffer(&self.block_vertex_buffer, byte_offset, bytemuck::cast_slice(bucket));
@@ -1594,15 +1791,15 @@ impl Renderer {
                 dis_params: [0.30, 2.29, 0.0, 0.0],
                 st_disabled: [0.50, 0.20, 0.0, 0.0],
             };
-            self.queue.write_buffer(&self.block_uniform, 0, bytemuck::bytes_of(&uniform));
+            self.queue.write_buffer(&self.block_uniform, slot as u64 * BLOCK_UNIFORM_STRIDE, bytemuck::bytes_of(&uniform));
         }
 
-        self.upload_text();
+        self.upload_text(slot);
         (block_count, line_count)
     }
 
     /// 上传文本图集（有变化时）与文本顶点。
-    fn upload_text(&mut self) {
+    fn upload_text(&mut self, slot: usize) {
         if self.atlas_dirty {
             self.queue.write_texture(
                 self.text_atlas_tex.as_image_copy(),
@@ -1614,19 +1811,21 @@ impl Renderer {
         }
         if !self.text_vertices.is_empty() {
             self.ensure_text_capacity(self.text_vertices.len());
-            self.queue.write_buffer(&self.text_buffer, 0, bytemuck::cast_slice(&self.text_vertices));
+            let off = slot_off(slot, self.text_capacity, std::mem::size_of::<NoteVertex>());
+            self.queue.write_buffer(&self.text_buffer, off, bytemuck::cast_slice(&self.text_vertices));
         }
         if !self.top_text_vertices.is_empty() {
             self.ensure_top_text_capacity(self.top_text_vertices.len());
-            self.queue.write_buffer(&self.top_text_buffer, 0, bytemuck::cast_slice(&self.top_text_vertices));
+            let off = slot_off(slot, self.top_text_capacity, std::mem::size_of::<NoteVertex>());
+            self.queue.write_buffer(&self.top_text_buffer, off, bytemuck::cast_slice(&self.top_text_vertices));
         }
     }
 
-    fn ensure_vertex_capacity(&mut self, needed: usize) { if needed <= self.vertex_capacity { return; } let c = needed.next_power_of_two(); self.vertex_buffer = create_vertex_buffer(&self.device, c); self.vertex_capacity = c; }
-    fn ensure_block_capacity(&mut self, needed: usize) { if needed <= self.block_capacity { return; } let c = needed.next_power_of_two(); self.block_vertex_buffer = create_block_vertex_buffer(&self.device, c); self.block_capacity = c; }
-    fn ensure_note_capacity(&mut self, needed: usize) { if needed <= self.note_capacity { return; } let c = needed.next_power_of_two(); self.note_buffer = create_note_vertex_buffer(&self.device, c); self.note_capacity = c; }
-    fn ensure_text_capacity(&mut self, needed: usize) { if needed <= self.text_capacity { return; } let c = needed.next_power_of_two(); self.text_buffer = create_note_vertex_buffer(&self.device, c); self.text_capacity = c; }
-    fn ensure_top_text_capacity(&mut self, needed: usize) { if needed <= self.top_text_capacity { return; } let c = needed.next_power_of_two(); self.top_text_buffer = create_note_vertex_buffer(&self.device, c); self.top_text_capacity = c; }
+    fn ensure_vertex_capacity(&mut self, needed: usize) { if needed <= self.vertex_capacity { return; } let c = needed.next_power_of_two(); self.vertex_buffer = create_vertex_buffer(&self.device, c * PLAY_SLOTS); self.vertex_capacity = c; }
+    fn ensure_block_capacity(&mut self, needed: usize) { if needed <= self.block_capacity { return; } let c = needed.next_power_of_two(); self.block_vertex_buffer = create_block_vertex_buffer(&self.device, c * PLAY_SLOTS); self.block_capacity = c; }
+    fn ensure_note_capacity(&mut self, needed: usize) { if needed <= self.note_capacity { return; } let c = needed.next_power_of_two(); self.note_buffer = create_note_vertex_buffer(&self.device, c * PLAY_SLOTS); self.note_capacity = c; }
+    fn ensure_text_capacity(&mut self, needed: usize) { if needed <= self.text_capacity { return; } let c = needed.next_power_of_two(); self.text_buffer = create_note_vertex_buffer(&self.device, c * PLAY_SLOTS); self.text_capacity = c; }
+    fn ensure_top_text_capacity(&mut self, needed: usize) { if needed <= self.top_text_capacity { return; } let c = needed.next_power_of_two(); self.top_text_buffer = create_note_vertex_buffer(&self.device, c * PLAY_SLOTS); self.top_text_capacity = c; }
 
     /// 各 phase 在块顶点缓冲中的 `[start, end)`（按 phase 顺序连续写入）。
     fn block_phase_ranges(&self) -> [(u32, u32); 6] {
@@ -1640,7 +1839,14 @@ impl Renderer {
         ranges
     }
 
-    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, block_count: u32, line_count: u32) {
+    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, block_count: u32, line_count: u32, slot: usize) {
+        // 本槽在环形缓冲中的偏移。
+        let voff = slot_off(slot, self.vertex_capacity, std::mem::size_of::<Vertex>());
+        let noff = slot_off(slot, self.note_capacity, std::mem::size_of::<NoteVertex>());
+        let boff = slot_off(slot, self.block_capacity, std::mem::size_of::<BlockVertex>());
+        let toff = slot_off(slot, self.text_capacity, std::mem::size_of::<NoteVertex>());
+        let ttoff = slot_off(slot, self.top_text_capacity, std::mem::size_of::<NoteVertex>());
+        let uoff = (slot as u64 * BLOCK_UNIFORM_STRIDE) as u32;
         // 各阶段是否有块，用于跳过无意义的重型 pass。
         let ranges = self.block_phase_ranges();
         let has = |i: usize| ranges[i].1 > ranges[i].0;
@@ -1648,9 +1854,9 @@ impl Renderer {
         let ready = has(4) || has(5);
         // ready 阶段会同时写入 disabled RT，故 disabled 内容还包含 ready。
         let disabled = has(2) || has(3) || ready;
-        // compose1 / active 只看 enabled；compose2 被 scene/active 读取；ready_out 被 active 读取。
-        let need_disabled = disabled || enabled;
-        let need_ready = enabled;
+        // compose2 / ready 只在真的有对应阶段几何时执行；对应 RT 会被 sprite pass 先清空。
+        let need_disabled = disabled;
+        let need_ready = ready;
 
         if block_count > 0 {
             // 6 张遮罩：普通块用 BlockSprite，减块用 SubtractBlockBlender（逐 quad）
@@ -1682,32 +1888,33 @@ impl Renderer {
                     }
                 }
                 pass.set_pipeline(pipes[i]);
-                pass.set_bind_group(0, &self.sprite_bg, &[]);
-                pass.set_vertex_buffer(0, self.block_vertex_buffer.slice(..));
+                pass.set_bind_group(0, &self.sprite_bg, &[uoff]);
+                pass.set_vertex_buffer(0, self.block_vertex_buffer.slice(boff..));
                 for r in &draw_ranges[..nr] { if r.1 > r.0 { pass.draw(r.0..r.1, 0..1); } }
             }
 
             // compose1 / compose2
             if enabled {
-                self.fullscreen_pass(encoder, &self.rt_composed_enabled.1, &self.compose1_pipeline, &self.compose1_bg);
+                self.fullscreen_pass(encoder, &self.rt_composed_enabled.1, &self.compose1_pipeline, &self.compose1_bg, &[uoff]);
             }
             if need_disabled {
-                self.fullscreen_pass(encoder, &self.rt_composed_disabled.1, &self.compose2_pipeline, &self.compose2_bg);
+                self.fullscreen_pass(encoder, &self.rt_composed_disabled.1, &self.compose2_pipeline, &self.compose2_bg, &[uoff]);
             }
             // Unlit/ReadyBlock：纯预备遮罩 + 禁用合成 -> 呼吸脉冲（rt_ready_out）
             if need_ready {
-                self.fullscreen_pass(encoder, &self.rt_ready_out.1, &self.ready_pipeline, &self.ready_bg);
+                let bg = if need_disabled { &self.ready_bg } else { &self.ready_bg_zero };
+                self.fullscreen_pass(encoder, &self.rt_ready_out.1, &self.ready_pipeline, bg, &[uoff]);
             }
             if enabled {
                 // edge -> effect.R
-                self.fullscreen_pass(encoder, &self.rt_effect.1, &self.edge_pipeline, &self.edge_bg);
+                self.fullscreen_pass(encoder, &self.rt_effect.1, &self.edge_pipeline, &self.edge_bg, &[uoff]);
                 // glow ping-pong
                 let outputs = [&self.ping_a.1, &self.ping_b.1, &self.ping_a.1, &self.ping_b.1, &self.ping_a.1];
                 for i in 0..self.glow_bgs.len() {
-                    self.fullscreen_pass(encoder, outputs[i], &self.glow_pipeline, &self.glow_bgs[i]);
+                    self.fullscreen_pass(encoder, outputs[i], &self.glow_pipeline, &self.glow_bgs[i], &[uoff]);
                 }
                 // 末轮只写 effect.G（保留 effect.R 的边缘），故必须 load 而非 clear
-                self.fullscreen_pass_load(encoder, &self.rt_effect.1, &self.glow_final_pipeline, &self.glow_final_bg);
+                self.fullscreen_pass_load(encoder, &self.rt_effect.1, &self.glow_final_pipeline, &self.glow_final_bg, &[uoff]);
             }
         }
 
@@ -1729,13 +1936,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             if line_count > 0 {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(voff..));
                 pass.draw(0..line_count, 0..1);
             }
             // 音符（在判定线之上、DisabledBlock 之下）
             if !self.note_draws.is_empty() {
                 pass.set_pipeline(&self.note_pipeline);
-                pass.set_vertex_buffer(0, self.note_buffer.slice(..));
+                pass.set_vertex_buffer(0, self.note_buffer.slice(noff..));
                 for &(tex, start, count) in &self.note_draws {
                     pass.set_bind_group(0, &self.note_bind_groups[tex], &[]);
                     pass.draw(start..start + count, 0..1);
@@ -1743,7 +1950,7 @@ impl Renderer {
             }
             if disabled {
                 pass.set_pipeline(&self.disabled_pipeline);
-                pass.set_bind_group(0, &self.disabled_bg, &[]);
+                pass.set_bind_group(0, &self.disabled_bg, &[uoff]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -1757,12 +1964,14 @@ impl Renderer {
             });
             pass.set_pipeline(&self.text_pipeline);
             pass.set_bind_group(0, &self.text_bg, &[]);
-            pass.set_vertex_buffer(0, self.text_buffer.slice(..));
+            pass.set_vertex_buffer(0, self.text_buffer.slice(toff..));
             pass.draw(0..self.text_vertices.len() as u32, 0..1);
         }
         // 2) Blit(CameraTarget -> sceneColorRT)：由 scene pass 同时把生效减块从场景色中
         //    扣除（等价 `SubtractBlockPostProcessor`），供 ActiveBlock 的 `_SceneColor`。
-        self.fullscreen_pass(encoder, &self.rt_scene.1, &self.scene_pipeline, &self.scene_bg);
+        if enabled {
+            self.fullscreen_pass(encoder, &self.rt_scene.1, &self.scene_pipeline, &self.scene_bg, &[]);
+        }
         // 3) ActiveBlock 预乘覆盖到 scene_full（此时 `_SceneColor` 已就绪）
         if enabled {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1771,36 +1980,41 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.active_pipeline);
-            pass.set_bind_group(0, &self.active_bg, &[]);
+            let bg = if ready { &self.active_bg } else { &self.active_bg_zero };
+            pass.set_bind_group(0, bg, &[uoff]);
             pass.draw(0..3, 0..1);
         }
-        // 3.5) 水印：始终叠加到 scene_full 最上层，不受块影响
-        if !self.top_text_vertices.is_empty() {
+        // 3.5) 水印并入最终拷贝 pass（拷贝是恒等 REPLACE，之后叠文字与先画进 scene_full 再拷贝一致）。
+        // 4) 合成结果拷贝到目标（交换链或离屏导出纹理），并在同一 pass 叠加最上层水印。
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("watermark"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.rt_scene_full.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.text_pipeline);
-            pass.set_bind_group(0, &self.text_bg, &[]);
-            pass.set_vertex_buffer(0, self.top_text_buffer.slice(..));
-            pass.draw(0..self.top_text_vertices.len() as u32, 0..1);
+            pass.set_pipeline(&self.copy_pipeline);
+            pass.set_bind_group(0, &self.copy_bg, &[]);
+            pass.draw(0..3, 0..1);
+            if !self.top_text_vertices.is_empty() {
+                pass.set_pipeline(&self.text_pipeline);
+                pass.set_bind_group(0, &self.text_bg, &[]);
+                pass.set_vertex_buffer(0, self.top_text_buffer.slice(ttoff..));
+                pass.draw(0..self.top_text_vertices.len() as u32, 0..1);
+            }
         }
-        // 4) 合成结果拷贝到目标（交换链或离屏导出纹理）
-        self.fullscreen_pass(encoder, view, &self.copy_pipeline, &self.copy_bg);
     }
 
     /// 渲染一帧到离屏导出纹理并拷贝到第 `slot` 个回读缓冲（供视频导出），不触碰窗口交换链。
     /// 只提交、不等待，返回提交序号；由写盘线程 `map` 后直接写管道（零拷贝）。
     pub fn render_export(&mut self, slot: usize) -> wgpu::SubmissionIndex {
         let t0 = Instant::now();
-        let (block_count, line_count) = self.prepare_frame();
+        let (block_count, line_count) = self.prepare_frame(0);
         let t1 = Instant::now();
         self.ensure_export();
         let (tex, view) = self.export_rt.clone().unwrap();
         let [w, h] = self.export_size;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("export") });
-        self.encode_scene(&mut encoder, &view, block_count, line_count);
+        self.encode_scene(&mut encoder, &view, block_count, line_count, 0);
         let t2 = Instant::now();
         encoder.copy_texture_to_buffer(
             tex.as_image_copy(),
@@ -1902,7 +2116,7 @@ impl Renderer {
         if p > 0.0 {
             self.draw_rect([bx + bw * p / 2.0, by], [bw * p, bh], green);
         }
-        self.upload_text();
+        self.upload_text(0);
         // 还原渲染坐标系。
         (self.render_size, self.design, self.fit, self.origin, self.y_up, self.render_scale) = saved;
 
@@ -1930,22 +2144,22 @@ impl Renderer {
         self.queue.present(frame);
     }
 
-    fn fullscreen_pass(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup) {
-        self.fullscreen_pass_op(encoder, target, pipeline, bg, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+    fn fullscreen_pass(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, offsets: &[u32]) {
+        self.fullscreen_pass_op(encoder, target, pipeline, bg, offsets, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
     }
 
-    fn fullscreen_pass_load(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup) {
-        self.fullscreen_pass_op(encoder, target, pipeline, bg, wgpu::LoadOp::Load);
+    fn fullscreen_pass_load(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, offsets: &[u32]) {
+        self.fullscreen_pass_op(encoder, target, pipeline, bg, offsets, wgpu::LoadOp::Load);
     }
 
-    fn fullscreen_pass_op(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, load: wgpu::LoadOp<wgpu::Color>) {
+    fn fullscreen_pass_op(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, offsets: &[u32], load: wgpu::LoadOp<wgpu::Color>) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fullscreen"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
             ..Default::default()
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bg, &[]);
+        pass.set_bind_group(0, bg, offsets);
         pass.draw(0..3, 0..1);
     }
 }
@@ -2110,12 +2324,18 @@ fn create_rt_msaa(device: &wgpu::Device, size: [u32; 2], label: &str, format: wg
     ((msaa, msaa_view), create_rt_fmt(device, size, label, format))
 }
 
-fn ub(binding: u32) -> wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None } }
+fn ub(binding: u32) -> wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None }, count: None } }
 fn tex(binding: u32) -> wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None } }
 fn smp(binding: u32) -> wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None } }
 fn ubf(binding: u32) -> wgpu::BindGroupLayoutEntry { wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None } }
 
 fn bgl(device: &wgpu::Device, label: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> wgpu::BindGroupLayout { device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries }) }
+
+/// block uniform 的绑定必须限定为单槽大小，才能真正使用动态偏移（否则 offset+整块 > 缓冲）。
+fn block_uniform_binding(buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
+    let size = std::num::NonZeroU64::new(std::mem::size_of::<BlockUniform>() as u64);
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size })
+}
 
 fn create_sprite_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "sprite", &[ub(0), tex(1), smp(2)]) }
 fn create_compose1_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "compose1", &[ub(0), tex(1), tex(2), tex(3), smp(4), smp(5)]) }
@@ -2131,32 +2351,32 @@ fn create_copy_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "copy", &
 fn create_note_bgl(d: &wgpu::Device) -> wgpu::BindGroupLayout { bgl(d, "note", &[tex(0), smp(1)]) }
 
 fn bg_sprite(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_sprite_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_sprite_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 fn bg_compose1(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, t2: &wgpu::TextureView, rt_s: &wgpu::Sampler, disp_s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_compose1_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(disp_s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_compose1_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(disp_s) }] })
 }
 fn bg_compose2(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_compose2_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_compose2_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 fn bg_edge(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_edge_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_edge_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 fn bg_glow(d: &wgpu::Device, u: &wgpu::Buffer, cfg: &wgpu::Buffer, t0: &wgpu::TextureView, compose: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_glow_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: cfg.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(compose) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_glow_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: cfg.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(compose) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 fn bg_glow_final(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_glow_final_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_glow_final_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 fn bg_disabled(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, t2: &wgpu::TextureView, rt_s: &wgpu::Sampler, disp_s: &wgpu::Sampler, spark_s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_disabled_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(spark_s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_disabled_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(spark_s) }] })
 }
 fn bg_ready(d: &wgpu::Device, u: &wgpu::Buffer, ready_n: &wgpu::TextureView, ready_s: &wgpu::TextureView, compose: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_ready_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ready_n) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ready_s) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(compose) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_ready_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(ready_n) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ready_s) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(compose) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(s) }] })
 }
 #[allow(clippy::too_many_arguments)]
 fn bg_active(d: &wgpu::Device, u: &wgpu::Buffer, t0: &wgpu::TextureView, t1: &wgpu::TextureView, t2: &wgpu::TextureView, t3: &wgpu::TextureView, t4: &wgpu::TextureView, t5: &wgpu::TextureView, scene_s: &wgpu::Sampler, rt_s: &wgpu::Sampler, disp_s: &wgpu::Sampler, spark_s: &wgpu::Sampler, effect_s: &wgpu::Sampler) -> wgpu::BindGroup {
-    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_active_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t3) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(t4) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(spark_s) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t5) }, wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(effect_s) }, wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(scene_s) }] })
+    d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_active_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: block_uniform_binding(u) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(t0) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t1) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(t2) }, wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t3) }, wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(t4) }, wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(rt_s) }, wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(disp_s) }, wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(spark_s) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(t5) }, wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(effect_s) }, wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(scene_s) }] })
 }
 fn bg_scene(d: &wgpu::Device, scene: &wgpu::TextureView, subtract: &wgpu::TextureView, s: &wgpu::Sampler) -> wgpu::BindGroup {
     d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &create_scene_bgl(d), entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(subtract) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(s) }] })
@@ -2197,6 +2417,11 @@ fn build_fullscreen(device: &wgpu::Device, label: &str, src: &str, entry: &str, 
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask })] }),
         multiview_mask: None, cache: None,
     })
+}
+
+/// 环形缓冲中第 `slot` 段的字节偏移（每段容量相同）。
+fn slot_off(slot: usize, capacity: usize, elem_size: usize) -> u64 {
+    (slot * capacity * elem_size) as u64
 }
 
 fn create_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
