@@ -238,6 +238,9 @@ ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
     --output, --out <路径>  导出视频的输出路径（仅 --recorder 有效）
     --ffmpeg <路径>         ffmpeg 路径（省略时自动查运行目录/可执行目录/PATH）
     --frames <数量>         最多导出的帧数（仅 --recorder 有效）
+    --nvenc-preset <p1..p7> NVENC 预设（默认 p5；p1 更快、画质略变，仅导出）
+    --nvenc-cq <0..51>      NVENC VBR CQ（默认 19；越小画质越高/体积越大，仅导出）
+    --fast-encode           等价 --nvenc-preset p1 --nvenc-cq 16（仅导出）
     -h, --help              显示本帮助
 
 路径:
@@ -277,6 +280,12 @@ struct Options {
     fps: Option<u32>,
     /// 播放是否开启垂直同步（`--vsync`）。
     vsync: bool,
+    /// NVENC 预设（`--nvenc-preset`，p1..p7）。
+    nvenc_preset: Option<String>,
+    /// NVENC VBR CQ（`--nvenc-cq`，0..51）。
+    nvenc_cq: Option<u32>,
+    /// 快速编码：等价 `--nvenc-preset p1 --nvenc-cq 16`。
+    fast_encode: bool,
 }
 
 /// 取出选项取值：优先 `--flag=value`，否则消费后一个参数。
@@ -389,6 +398,25 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.fps = Some(n);
             }
             "--vsync" => o.vsync = true,
+            "--nvenc-preset" => {
+                let v = take_value(args, &mut i, inline, "--nvenc-preset")?;
+                let lower = v.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7") {
+                    return Err(format!("无效的 NVENC 预设：{v}（应为 p1..p7）"));
+                }
+                o.nvenc_preset = Some(lower);
+            }
+            "--nvenc-cq" => {
+                let v = take_value(args, &mut i, inline, "--nvenc-cq")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("无效的 NVENC CQ：{v}（应为 0..51）"))?;
+                if n > 51 {
+                    return Err(format!("无效的 NVENC CQ：{v}（应为 0..51）"));
+                }
+                o.nvenc_cq = Some(n);
+            }
+            "--fast-encode" => o.fast_encode = true,
             "--" => {
                 // 之后所有参数都视为位置参数。
                 for extra in &args[i + 1..] {
@@ -430,6 +458,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         if o.ffmpeg.is_some() {
             eprintln!("提示：--ffmpeg 仅在 --recorder 模式下生效，已忽略。");
             o.ffmpeg = None;
+        }
+        if o.nvenc_preset.is_some() || o.nvenc_cq.is_some() || o.fast_encode {
+            eprintln!("提示：--nvenc-preset/--nvenc-cq/--fast-encode 仅在 --recorder 模式下生效，已忽略。");
+            o.nvenc_preset = None;
+            o.nvenc_cq = None;
+            o.fast_encode = false;
         }
     }
     Ok(o)
@@ -544,7 +578,13 @@ fn main() {
 
     // ---- 视频导出模式 ----
     if opts.recorder {
-        export::run(chart_path, music_path, chart, illustration, icon, opts.size, opts.scale, output_arg, ffmpeg_arg.map(std::path::PathBuf::from), opts.frames, opts.random_sfx, opts.msaa);
+        let mut nvenc_preset = opts.nvenc_preset.take();
+        let mut nvenc_cq = opts.nvenc_cq.take();
+        if opts.fast_encode {
+            nvenc_preset.get_or_insert_with(|| "p1".to_string());
+            nvenc_cq.get_or_insert(16);
+        }
+        export::run(chart_path, music_path, chart, illustration, icon, opts.size, opts.scale, output_arg, ffmpeg_arg.map(std::path::PathBuf::from), opts.frames, opts.random_sfx, opts.msaa, nvenc_preset, nvenc_cq);
         return;
     }
 

@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,8 @@ pub fn run(
     max_frames: Option<usize>,
     random_sfx: bool,
     msaa: u32,
+    nvenc_preset: Option<String>,
+    nvenc_cq: Option<u32>,
 ) {
     let ffmpeg = match ffmpeg_arg {
         Some(p) if p.is_file() => p,
@@ -134,8 +136,16 @@ pub fn run(
         },
     };
     let abs_ffmpeg = ffmpeg.canonicalize().unwrap_or(ffmpeg);
-    let (enc_name, enc_args) = pick_video_encoder(&abs_ffmpeg);
-    println!("视频编码器：{enc_name}（优先硬件加速）");
+    let (enc_name, enc_args) = pick_video_encoder(&abs_ffmpeg, nvenc_preset.as_deref(), nvenc_cq);
+    if enc_name == "h264_nvenc" {
+        println!(
+            "视频编码器：{enc_name}（preset={}, cq={}）",
+            nvenc_preset.as_deref().unwrap_or("p5"),
+            nvenc_cq.unwrap_or(19)
+        );
+    } else {
+        println!("视频编码器：{enc_name}（优先硬件加速）");
+    }
     let music_len = ffmpeg_duration(&abs_ffmpeg, &music_path).unwrap_or(0.0);
     if music_len <= 0.0 {
         eprintln!("无法读取音乐时长：{music_path}");
@@ -519,22 +529,25 @@ impl ApplicationHandler for Recorder {
 }
 
 /// 选择视频编码器：优先硬件加速（NVENC → QSV → AMF），不可用则回退 libx264。
-fn pick_video_encoder(ffmpeg: &Path) -> (&'static str, Vec<String>) {
-    let candidates: [(&str, &[&str]); 3] = [
-        ("h264_nvenc", &["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-pix_fmt", "yuv420p"]),
-        ("h264_qsv", &["-c:v", "h264_qsv", "-global_quality", "19", "-pix_fmt", "nv12"]),
-        ("h264_amf", &["-c:v", "h264_amf", "-quality", "balanced", "-qp_i", "18", "-qp_p", "18", "-pix_fmt", "yuv420p"]),
-    ];
+/// `preset`/`cq` 仅作用于 NVENC；未指定时保持原有的 p5/cq19。
+fn pick_video_encoder(ffmpeg: &Path, preset: Option<&str>, cq: Option<u32>) -> (&'static str, Vec<String>) {
+    let nv_preset = preset.unwrap_or("p5");
+    let nv_cq = cq.unwrap_or(19).to_string();
+    let nvenc: Vec<String> = ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", nv_cq.as_str(), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        .iter().map(|s| s.to_string()).collect();
+    let qsv: Vec<String> = ["-c:v", "h264_qsv", "-global_quality", "19", "-pix_fmt", "nv12"].iter().map(|s| s.to_string()).collect();
+    let amf: Vec<String> = ["-c:v", "h264_amf", "-quality", "balanced", "-qp_i", "18", "-qp_p", "18", "-pix_fmt", "yuv420p"].iter().map(|s| s.to_string()).collect();
+    let candidates: [(&'static str, Vec<String>); 3] = [("h264_nvenc", nvenc), ("h264_qsv", qsv), ("h264_amf", amf)];
     for (name, args) in candidates {
-        if encoder_works(ffmpeg, args) {
-            return (name, args.iter().map(|s| s.to_string()).collect());
+        if encoder_works(ffmpeg, &args) {
+            return (name, args);
         }
     }
     ("libx264", vec!["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"].iter().map(|s| s.to_string()).collect())
 }
 
 /// 用候选参数试编码一小段，判断该编码器与参数是否真的可用（列出≠运行时可用）。
-fn encoder_works(ffmpeg: &Path, enc_args: &[&str]) -> bool {
+fn encoder_works(ffmpeg: &Path, enc_args: &[String]) -> bool {
     Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1"])
         .args(enc_args)
@@ -547,8 +560,9 @@ fn encoder_works(ffmpeg: &Path, enc_args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// 启动 ffmpeg：stdin = 原始 BGRA 帧，音频 = 音乐文件 + 打击音轨，`amix` 混合后编码。
-fn spawn_ffmpeg(ffmpeg: &Path, enc_args: &[String], music: &str, sfx_wav: &Path, out: &str, fps: u32, w: u32, h: u32, dur: f32) -> (Child, ChildStdin) {
+/// 启动 ffmpeg：stdin = 原始 BGR0 帧（回读缓冲的 BGRA，仅 alpha 被忽略；
+/// 实测与 bgra 输入编码结果逐字节一致，但 swscale 路径更快），音频 = 音乐文件 + 打击音轨，`amix` 混合后编码。
+fn spawn_ffmpeg(ffmpeg: &Path, enc_args: &[String], music: &str, sfx_wav: &Path, out: &str, fps: u32, w: u32, h: u32, dur: f32) -> (Child, Box<dyn Write + Send>) {
     // 回读缓冲每行按 256 字节对齐，实际宽度会大于 w；用 crop 裁回 w（x=0，丢弃行尾 padding），
     // 可见像素与原来逐行剥离完全一致，但省掉主线程的逐行拷贝。
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -572,21 +586,78 @@ fn spawn_ffmpeg(ffmpeg: &Path, enc_args: &[String], music: &str, sfx_wav: &Path,
     );
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "warning"])
-        .args(["-f", "rawvideo", "-pixel_format", "bgra", "-video_size", &format!("{padded_w}x{h}"), "-framerate", &fps.to_string(), "-i", "pipe:0"])
+        .args(["-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", &format!("{padded_w}x{h}"), "-framerate", &fps.to_string(), "-i", "pipe:0"])
         .arg("-i").arg(music)
         .arg("-i").arg(sfx_wav)
         .args(["-filter_complex", &filter])
-        .args(["-map", "[v]", "-map", "[a]"])
-        .args(enc_args)
-        .args(["-fps_mode", "passthrough", "-c:a", "aac", "-b:a", "192k"])
-        .args(["-t", &format!("{dur:.6}")])
-        .arg(out)
-        .stdin(Stdio::piped())
+        .args(["-map", "[v]"]);
+    // 仅性能诊断：跳过编码与封装，直接丢弃（测管道/读取上限）。
+    if std::env::var_os("CH_PHI_NULL_SINK").is_some() {
+        cmd.args(["-map", "[a]", "-c:a", "pcm_s16le", "-f", "null", "-"]);
+    } else {
+        cmd.args(["-map", "[a]"])
+            .args(enc_args)
+            .args(["-fps_mode", "passthrough", "-c:a", "aac", "-b:a", "192k"])
+            .args(["-t", &format!("{dur:.6}")])
+            .arg(out);
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let mut child = cmd.spawn().expect("启动 ffmpeg 失败（请确认 ffmpeg.exe 可用）");
-    let stdin = child.stdin.take().expect("无法获取 ffmpeg stdin");
-    (child, stdin)
+    // 可选的大缓冲匿名管道：标准库管道默认只有几 KB，1440p 每帧 6MB 会产生上千次 WriteFile。
+    #[cfg(windows)]
+    let big = std::env::var("CH_PHI_PIPE_MB")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .and_then(|mb| create_big_pipe(mb.saturating_mul(1024 * 1024)));
+    #[cfg(not(windows))]
+    let big: Option<(std::fs::File, std::fs::File)> = None;
+    if let Some((read, write)) = big {
+        cmd.stdin(Stdio::from(read));
+        let child = cmd.spawn().expect("启动 ffmpeg 失败（请确认 ffmpeg.exe 可用）");
+        (child, Box::new(write))
+    } else {
+        cmd.stdin(Stdio::piped());
+        let mut child = cmd.spawn().expect("启动 ffmpeg 失败（请确认 ffmpeg.exe 可用）");
+        let stdin = child.stdin.take().expect("无法获取 ffmpeg stdin");
+        (child, Box::new(stdin))
+    }
+}
+
+/// 创建带指定建议缓冲区的匿名管道，仅读端可被 ffmpeg 继承；返回 `(读端, 写端)`。
+#[cfg(windows)]
+fn create_big_pipe(size: u32) -> Option<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::FromRawHandle;
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        security_descriptor: *mut core::ffi::c_void,
+        inherit_handle: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(read: *mut *mut core::ffi::c_void, write: *mut *mut core::ffi::c_void, attrs: *const SecurityAttributes, size: u32) -> i32;
+        fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    unsafe {
+        let attrs = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 0,
+        };
+        let mut read: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut write: *mut core::ffi::c_void = std::ptr::null_mut();
+        if CreatePipe(&mut read, &mut write, &attrs, size) == 0 {
+            return None;
+        }
+        // 只让子进程继承读端，写端留在本进程（否则子进程也持写端，EOF 永远不到）。
+        if SetHandleInformation(read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+            return None;
+        }
+        Some((std::fs::File::from_raw_handle(read), std::fs::File::from_raw_handle(write)))
+    }
 }
 
 // ---- 打击音轨生成 ----
