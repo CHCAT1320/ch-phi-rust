@@ -370,6 +370,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     )
 }
 
+fn sprite_mrt_shader() -> String {
+    format!(
+        "{U_STRUCT}
+@group(0) @binding(1) var mask_tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+struct VsOut {{ @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> }};
+@vertex
+fn vs_main(@location(0) position: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) phase: f32) -> VsOut {{
+    var o: VsOut; o.pos = vec4<f32>(position, 0.0, 1.0); o.uv = uv; o.color = color; return o;
+}}
+struct FragOut {{ @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }};
+@fragment
+fn fs_main(in: VsOut) -> FragOut {{
+    let cov = textureSample(mask_tex, samp, in.uv).r;
+    var o: FragOut;
+    o.a = vec4<f32>(cov * in.color.rgb, in.color.a);
+    o.b = vec4<f32>(0.0);
+    return o;
+}}"
+    )
+}
+
 fn compose1_shader() -> String {
     format!(
         "{U_STRUCT}
@@ -439,6 +461,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let m = max9(in.uv) - textureSample(compose_tex, samp, in.uv).x;
     let e = clamp(m, 0.0, 1.0);
     return vec4<f32>(e, 0.0, 0.0, 0.0);
+}}"
+    )
+}
+
+fn edge_glow0_shader() -> String {
+    format!(
+        "{U_STRUCT}
+struct GlowConfig {{ data: vec4<f32> }};
+@group(0) @binding(1) var<uniform> config: GlowConfig;
+@group(0) @binding(2) var main_tex: texture_2d<f32>;
+@group(0) @binding(3) var compose_tex: texture_2d<f32>;
+@group(0) @binding(4) var samp: sampler;
+{FULLSCREEN_VS}
+struct FragOut {{ @location(0) edge: vec4<f32>, @location(1) glow: vec4<f32> }};
+@fragment
+fn fs_main(in: VsOut) -> FragOut {{
+    // edge 与 glow 第一轮共用同一张 composedEnabled 与同一组 9 邻域采样。
+    let t = u.texel.xy;
+    let c = textureSample(main_tex, samp, in.uv);
+    var m = c.x;
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>( t.x, 0.0)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>(-t.x, 0.0)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>(0.0,  t.y)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>(0.0, -t.y)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>( t.x,  t.y)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>( t.x, -t.y)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>(-t.x,  t.y)).x);
+    m = max(m, textureSample(main_tex, samp, in.uv + vec2<f32>(-t.x, -t.y)).x);
+    let raw = m - c.x;
+    let e = clamp(raw, 0.0, 1.0);
+    let ring = clamp(m - textureSample(compose_tex, samp, in.uv).x, 0.0, 1.0) * (1.0 - c.x);
+    let y = clamp(config.data.x * ring, 0.0, 1.0);
+    var o: FragOut;
+    o.edge = vec4<f32>(e, 0.0, 0.0, 0.0);
+    o.glow = vec4<f32>(m, y, 0.0, 0.0);
+    return o;
 }}"
     )
 }
@@ -597,6 +655,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     )
 }
 
+fn subtract_mrt_shader() -> String {
+    format!(
+        "{U_STRUCT}
+@group(0) @binding(1) var mask_tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+struct VsOut {{ @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }};
+@vertex
+fn vs_main(@location(0) position: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) phase: f32) -> VsOut {{
+    var o: VsOut; o.pos = vec4<f32>(position, 0.0, 1.0); o.uv = uv; return o;
+}}
+struct FragOut {{ @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }};
+@fragment
+fn fs_main(in: VsOut) -> FragOut {{
+    let t = textureSample(mask_tex, samp, in.uv).xy;
+    let lo = select(0.0, 1.0, t.x >= u.blend.x);
+    let hi = select(0.0, -1.0, t.x >= u.blend.y);
+    let st = lo + hi;
+    let k = clamp((t.y - 0.2) * -10.0, 0.0, 1.0);
+    let v = (k * -2.0 + 3.0) * (k * k) + st;
+    var o: FragOut;
+    o.a = vec4<f32>(0.0);
+    o.b = vec4<f32>(v, t.y * v * 10.0, 0.0, 1.0);
+    return o;
+}}"
+    )
+}
+
 fn active_shader() -> String {
     format!(
         "{U_STRUCT}
@@ -720,10 +805,15 @@ pub struct Renderer {
     vertex_capacity: usize,
 
     sprite_pipeline: wgpu::RenderPipeline,
+    /// 普通/减块遮罩合并（双渲染目标：rt_normal + rt_subtract）。
+    sprite_mrt_pipeline: wgpu::RenderPipeline,
+    subtract_mrt_pipeline: wgpu::RenderPipeline,
     sprite_pipeline_rg8: wgpu::RenderPipeline,
     compose1_pipeline: wgpu::RenderPipeline,
     compose2_pipeline: wgpu::RenderPipeline,
     edge_pipeline: wgpu::RenderPipeline,
+    /// edge 与 glow 第一轮合并（双渲染目标）。
+    edge_glow0_pipeline: wgpu::RenderPipeline,
     glow_pipeline: wgpu::RenderPipeline,
     glow_final_pipeline: wgpu::RenderPipeline,
     subtract_pipeline: wgpu::RenderPipeline,
@@ -752,6 +842,8 @@ pub struct Renderer {
     copy_bg: wgpu::BindGroup,
     /// 1×1 全零纹理（RG8），供“本帧无该阶段”时绑定。
     zero_view: wgpu::TextureView,
+    /// 仅性能评估：按位跳过某些 pass（`CH_PHI_SKIP`，默认 0）。
+    debug_skip: u32,
     bg_bg: wgpu::BindGroup,
     overlay_bg_a: wgpu::BindGroup,
     overlay_bg_b: wgpu::BindGroup,
@@ -1104,9 +1196,13 @@ impl Renderer {
         let compose1_pipeline = build_fullscreen(&device, "compose1", &compose1_shader(), "fs_main", MASK_FORMAT, &create_compose1_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
         let compose2_pipeline = build_fullscreen(&device, "compose2", &compose2_shader(), "fs_main", MASK2_FORMAT, &create_compose2_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
         let edge_pipeline = build_fullscreen(&device, "edge", &edge_shader(), "fs_main", MASK2_FORMAT, &create_edge_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
+        let edge_glow0_pipeline = build_fullscreen_mrt(&device, "edge_glow0", &edge_glow0_shader(), "fs_main", [MASK2_FORMAT, MASK2_FORMAT], &create_glow_bgl(&device), wgpu::BlendState::REPLACE, 1);
         let glow_pipeline = build_fullscreen(&device, "glow", &glow_shader(), "fs_main", MASK2_FORMAT, &create_glow_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
         let glow_final_pipeline = build_fullscreen(&device, "glow_final", &glow_final_shader(), "fs_main", MASK2_FORMAT, &create_glow_final_bgl(&device), wgpu::BlendState::REPLACE, false, wgpu::ColorWrites::GREEN, 1);
         let subtract_pipeline = build_fullscreen(&device, "subtract_blender", &subtract_blender_shader(), "fs_main", MASK_FORMAT, &create_sprite_bgl(&device), wgpu::BlendState::REPLACE, true, all, msaa);
+        // 普通/减块遮罩一次 pass 同时写两张 R8（write_mask 各自只开一个目标）。
+        let sprite_mrt_pipeline = build_block_mrt(&device, "sprite_mrt", &sprite_mrt_shader(), MASK_FORMAT, &create_sprite_bgl(&device), sprite_blend, [wgpu::ColorWrites::ALL, wgpu::ColorWrites::empty()], msaa);
+        let subtract_mrt_pipeline = build_block_mrt(&device, "subtract_mrt", &subtract_mrt_shader(), MASK_FORMAT, &create_sprite_bgl(&device), wgpu::BlendState::REPLACE, [wgpu::ColorWrites::empty(), wgpu::ColorWrites::ALL], msaa);
         let subtract_pipeline_rg8 = build_fullscreen(&device, "subtract_blender_rg8", &subtract_blender_shader(), "fs_main", MASK2_FORMAT, &create_sprite_bgl(&device), wgpu::BlendState::REPLACE, true, all, msaa);
         let disabled_pipeline = build_fullscreen(&device, "disabled", &disabled_shader(), "fs_main", config.format, &create_disabled_bgl(&device), wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }, false, all, msaa);
         let ready_pipeline = build_fullscreen(&device, "ready", &ready_shader(), "fs_main", MASK2_FORMAT, &create_ready_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
@@ -1180,9 +1276,10 @@ impl Renderer {
         Self {
             surface, device, queue, config,
             pipeline, vertex_buffer, vertex_capacity: INITIAL_VERTEX_CAPACITY,
-            sprite_pipeline, sprite_pipeline_rg8, compose1_pipeline, compose2_pipeline, edge_pipeline, glow_pipeline, glow_final_pipeline, subtract_pipeline, subtract_pipeline_rg8, disabled_pipeline, ready_pipeline, active_pipeline, scene_pipeline, copy_pipeline, overlay_pipeline,
+            sprite_pipeline, sprite_mrt_pipeline, subtract_mrt_pipeline, sprite_pipeline_rg8, compose1_pipeline, compose2_pipeline, edge_pipeline, edge_glow0_pipeline, glow_pipeline, glow_final_pipeline, subtract_pipeline, subtract_pipeline_rg8, disabled_pipeline, ready_pipeline, active_pipeline, scene_pipeline, copy_pipeline, overlay_pipeline,
             sprite_bg, compose1_bg, compose2_bg, edge_bg, glow_bgs, glow_final_bg, disabled_bg, ready_bg, ready_bg_zero, active_bg, active_bg_zero, scene_bg, copy_bg, zero_view, bg_bg, overlay_bg_a, overlay_bg_b,
             block_vertex_buffer, block_capacity: INITIAL_BLOCK_CAPACITY, block_uniform, glow_configs, rt_sampler, scene_sampler, disp_sampler, spark_sampler, effect_sampler,
+            debug_skip: std::env::var("CH_PHI_SKIP").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
             play_rt: None, play_size: [0, 0],
             disp_view: disp_tex.view, spark_view: spark_tex.view,
             rt_normal, rt_subtract, rt_disabled_normal, rt_disabled_subtract, rt_ready_normal, rt_ready_subtract, rt_ready_out, rt_composed_enabled, rt_composed_disabled, rt_effect, ping_a, ping_b, rt_scene_full, rt_scene, mask_msaa, scene_full_msaa,
@@ -1847,6 +1944,7 @@ impl Renderer {
         let toff = slot_off(slot, self.text_capacity, std::mem::size_of::<NoteVertex>());
         let ttoff = slot_off(slot, self.top_text_capacity, std::mem::size_of::<NoteVertex>());
         let uoff = (slot as u64 * BLOCK_UNIFORM_STRIDE) as u32;
+        let sk = |b: u32| self.debug_skip & b != 0;
         // 各阶段是否有块，用于跳过无意义的重型 pass。
         let ranges = self.block_phase_ranges();
         let has = |i: usize| ranges[i].1 > ranges[i].0;
@@ -1865,36 +1963,55 @@ impl Renderer {
             let pipes = [&self.sprite_pipeline, &self.subtract_pipeline, &self.sprite_pipeline_rg8, &self.subtract_pipeline_rg8, &self.sprite_pipeline_rg8, &self.subtract_pipeline_rg8];
             // ready 阶段同时写入 merged（disabled_*）与 ready_* 两张
             let extra = [(4usize, 2usize), (5usize, 3usize)];
-            for (i, target) in targets.iter().enumerate() {
-                let needed = match i {
-                    0 | 1 => enabled,
-                    2 | 3 => need_disabled,
-                    4 | 5 => need_ready,
-                    _ => false,
-                };
-                if !needed { continue; }
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("sprite"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.mask_msaa[i].1, depth_slice: None, resolve_target: if self.msaa > 1 { Some(target) } else { None }, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
-                    ..Default::default()
-                });
-                // merged 额外接收对应的 ready 阶段
-                let mut draw_ranges = [ranges[i], (0u32, 0u32), (0u32, 0u32)];
-                let mut nr = 1usize;
-                for (r, m) in extra {
-                    if m == i {
-                        draw_ranges[nr] = ranges[r];
-                        nr += 1;
-                    }
+            if !sk(1) {
+                if enabled {
+                    // 普通块与减块遮罩合并到一次 pass（两个 R8 目标，各自 write mask）。
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("sprite_mrt"),
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment { view: &self.mask_msaa[0].1, depth_slice: None, resolve_target: if self.msaa > 1 { Some(&self.rt_normal.1) } else { None }, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                            Some(wgpu::RenderPassColorAttachment { view: &self.mask_msaa[1].1, depth_slice: None, resolve_target: if self.msaa > 1 { Some(&self.rt_subtract.1) } else { None }, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                        ],
+                        ..Default::default()
+                    });
+                    pass.set_vertex_buffer(0, self.block_vertex_buffer.slice(boff..));
+                    pass.set_pipeline(&self.sprite_mrt_pipeline);
+                    pass.set_bind_group(0, &self.sprite_bg, &[uoff]);
+                    if ranges[0].1 > ranges[0].0 { pass.draw(ranges[0].0..ranges[0].1, 0..1); }
+                    pass.set_pipeline(&self.subtract_mrt_pipeline);
+                    pass.set_bind_group(0, &self.sprite_bg, &[uoff]);
+                    if ranges[1].1 > ranges[1].0 { pass.draw(ranges[1].0..ranges[1].1, 0..1); }
                 }
-                pass.set_pipeline(pipes[i]);
-                pass.set_bind_group(0, &self.sprite_bg, &[uoff]);
-                pass.set_vertex_buffer(0, self.block_vertex_buffer.slice(boff..));
-                for r in &draw_ranges[..nr] { if r.1 > r.0 { pass.draw(r.0..r.1, 0..1); } }
+                for (i, target) in targets.iter().enumerate().skip(2) {
+                    let needed = match i {
+                        2 | 3 => need_disabled,
+                        4 | 5 => need_ready,
+                        _ => false,
+                    };
+                    if !needed { continue; }
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("sprite"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.mask_msaa[i].1, depth_slice: None, resolve_target: if self.msaa > 1 { Some(target) } else { None }, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                        ..Default::default()
+                    });
+                    // merged 额外接收对应的 ready 阶段
+                    let mut draw_ranges = [ranges[i], (0u32, 0u32), (0u32, 0u32)];
+                    let mut nr = 1usize;
+                    for (r, m) in extra {
+                        if m == i {
+                            draw_ranges[nr] = ranges[r];
+                            nr += 1;
+                        }
+                    }
+                    pass.set_pipeline(pipes[i]);
+                    pass.set_bind_group(0, &self.sprite_bg, &[uoff]);
+                    pass.set_vertex_buffer(0, self.block_vertex_buffer.slice(boff..));
+                    for r in &draw_ranges[..nr] { if r.1 > r.0 { pass.draw(r.0..r.1, 0..1); } }
+                }
             }
 
             // compose1 / compose2
-            if enabled {
+            if enabled && !sk(2) {
                 self.fullscreen_pass(encoder, &self.rt_composed_enabled.1, &self.compose1_pipeline, &self.compose1_bg, &[uoff]);
             }
             if need_disabled {
@@ -1906,15 +2023,35 @@ impl Renderer {
                 self.fullscreen_pass(encoder, &self.rt_ready_out.1, &self.ready_pipeline, bg, &[uoff]);
             }
             if enabled {
-                // edge -> effect.R
-                self.fullscreen_pass(encoder, &self.rt_effect.1, &self.edge_pipeline, &self.edge_bg, &[uoff]);
-                // glow ping-pong
-                let outputs = [&self.ping_a.1, &self.ping_b.1, &self.ping_a.1, &self.ping_b.1, &self.ping_a.1];
-                for i in 0..self.glow_bgs.len() {
-                    self.fullscreen_pass(encoder, outputs[i], &self.glow_pipeline, &self.glow_bgs[i], &[uoff]);
+                let edge_on = !sk(4);
+                let glow_on = !sk(8);
+                if edge_on && glow_on {
+                    // 合并：一次写 effect(R) 与 pingA（glow 第一轮）。
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("edge_glow0"),
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment { view: &self.rt_effect.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                            Some(wgpu::RenderPassColorAttachment { view: &self.ping_a.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                        ],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.edge_glow0_pipeline);
+                    pass.set_bind_group(0, &self.glow_bgs[0], &[uoff]);
+                    pass.draw(0..3, 0..1);
+                } else if edge_on {
+                    self.fullscreen_pass(encoder, &self.rt_effect.1, &self.edge_pipeline, &self.edge_bg, &[uoff]);
+                }
+                if glow_on {
+                    let outputs = [&self.ping_a.1, &self.ping_b.1, &self.ping_a.1, &self.ping_b.1, &self.ping_a.1];
+                    let start = if edge_on { 1 } else { 0 };
+                    for i in start..self.glow_bgs.len() {
+                        self.fullscreen_pass(encoder, outputs[i], &self.glow_pipeline, &self.glow_bgs[i], &[uoff]);
+                    }
                 }
                 // 末轮只写 effect.G（保留 effect.R 的边缘），故必须 load 而非 clear
-                self.fullscreen_pass_load(encoder, &self.rt_effect.1, &self.glow_final_pipeline, &self.glow_final_bg, &[uoff]);
+                if !sk(16) {
+                    self.fullscreen_pass_load(encoder, &self.rt_effect.1, &self.glow_final_pipeline, &self.glow_final_bg, &[uoff]);
+                }
             }
         }
 
@@ -1969,11 +2106,11 @@ impl Renderer {
         }
         // 2) Blit(CameraTarget -> sceneColorRT)：由 scene pass 同时把生效减块从场景色中
         //    扣除（等价 `SubtractBlockPostProcessor`），供 ActiveBlock 的 `_SceneColor`。
-        if enabled {
+        if enabled && !sk(32) {
             self.fullscreen_pass(encoder, &self.rt_scene.1, &self.scene_pipeline, &self.scene_bg, &[]);
         }
         // 3) ActiveBlock 预乘覆盖到 scene_full（此时 `_SceneColor` 已就绪）
-        if enabled {
+        if enabled && !sk(64) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("active"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.rt_scene_full.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -2415,6 +2552,40 @@ fn build_fullscreen(device: &wgpu::Device, label: &str, src: &str, entry: &str, 
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
         depth_stencil: None, multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
         fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask })] }),
+        multiview_mask: None, cache: None,
+    })
+}
+
+/// 双渲染目标版本（用于 edge + glow 第一轮合并）。
+fn build_fullscreen_mrt(device: &wgpu::Device, label: &str, src: &str, entry: &str, formats: [wgpu::TextureFormat; 2], bgl: &wgpu::BindGroupLayout, blend: wgpu::BlendState, sample_count: u32) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    let layout = pipeline_layout(device, bgl);
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label), layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None, multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), targets: &[
+            Some(wgpu::ColorTargetState { format: formats[0], blend: Some(blend), write_mask: wgpu::ColorWrites::ALL }),
+            Some(wgpu::ColorTargetState { format: formats[1], blend: Some(blend), write_mask: wgpu::ColorWrites::ALL }),
+        ] }),
+        multiview_mask: None, cache: None,
+    })
+}
+
+/// 双渲染目标 + 块顶点布局（用于普通/减块遮罩合并）。
+fn build_block_mrt(device: &wgpu::Device, label: &str, src: &str, format: wgpu::TextureFormat, bgl: &wgpu::BindGroupLayout, blend: wgpu::BlendState, masks: [wgpu::ColorWrites; 2], sample_count: u32) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    let layout = pipeline_layout(device, bgl);
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label), layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[Some(BlockVertex::layout())] },
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None, multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[
+            Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: masks[0] }),
+            Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: masks[1] }),
+        ] }),
         multiview_mask: None, cache: None,
     })
 }
