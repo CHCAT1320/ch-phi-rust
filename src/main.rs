@@ -87,7 +87,7 @@ mod render_block;
 mod render_chart;
 mod renderer;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sasa::backend::cpal::{CpalBackend, CpalSettings};
 use sasa::{AudioClip, AudioManager, MusicParams, Sfx};
@@ -99,22 +99,103 @@ const MUSIC_PATH: &str = "assets/charts/DesultorySignals.technoplanet.0/Music.0.
 /// 默认谱面文件路径（相对项目根目录）。
 const CHART_PATH: &str = "assets/charts/DesultorySignals.technoplanet.0/Chart.EZ.json";
 
-/// 在谱面目录内查找 `Music.*`（任意音频格式；优先字典序第一）。
-fn find_music(chart_path: &str) -> String {
-    if let Some(dir) = Path::new(chart_path).parent() {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut found: Vec<String> = rd
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("Music."))
-                .collect();
-            found.sort();
-            if let Some(name) = found.into_iter().next() {
-                return dir.join(name).to_string_lossy().into_owned();
+/// 在谱面目录内查找音乐与插画（大小写不敏感，单次目录扫描）。
+///
+/// - 音乐：文件名以 `music.` 开头（`Music.0.wav`、`music.ogg`、`MUSIC.mp3` 均可），
+///   多个时按名称（小写）排序取第一个。
+/// - 插画：文件名以 `illustration` 开头，优先 `IllustrationBlur*`，其次其他插画。
+fn find_chart_resources(chart_path: &str) -> (Option<String>, Option<String>) {
+    let dir = Path::new(chart_path)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let files = list_files(dir);
+
+    let mut music: Vec<(String, PathBuf)> = files
+        .iter()
+        .filter(|(n, _)| n.to_lowercase().starts_with("music."))
+        .cloned()
+        .collect();
+    music.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let music = music
+        .into_iter()
+        .next()
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+
+    let mut illustrations: Vec<(u8, String, PathBuf)> = files
+        .into_iter()
+        .filter_map(|(n, p)| {
+            let lower = n.to_lowercase();
+            if lower.starts_with("illustration") {
+                let rank = if lower.contains("blur") { 0 } else { 1 };
+                Some((rank, lower, p))
+            } else {
+                None
             }
+        })
+        .collect();
+    illustrations.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let illustration = illustrations
+        .into_iter()
+        .next()
+        .map(|(_, _, p)| p.to_string_lossy().into_owned());
+
+    (music, illustration)
+}
+
+/// 列出目录内的文件（名称 + 完整路径，非递归）。读取失败时返回空。
+fn list_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let is_file = entry.metadata().map(|m| m.is_file()).unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            out.push((name, entry.path()));
         }
     }
-    MUSIC_PATH.to_owned()
+    out
+}
+
+/// 允许位置参数直接给目录：目录内恰好一个 `Chart*.json` 时自动使用，否则提示用 `--chart`。
+fn resolve_chart_input(input: String) -> String {
+    let path = Path::new(&input);
+    if !path.is_dir() {
+        return input;
+    }
+    let mut charts: Vec<PathBuf> = list_files(path)
+        .into_iter()
+        .filter(|(n, _)| {
+            let lower = n.to_lowercase();
+            lower.starts_with("chart") && lower.ends_with(".json")
+        })
+        .map(|(_, p)| p)
+        .collect();
+    charts.sort_by_key(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    match charts.len() {
+        1 => {
+            let found = charts.remove(0);
+            println!("目录中找到谱面：{}", found.display());
+            found.to_string_lossy().into_owned()
+        }
+        0 => {
+            eprintln!("目录中没有 Chart*.json：{input}");
+            std::process::exit(1);
+        }
+        _ => {
+            eprintln!("目录中有多个谱面，请用 --chart 指定其中之一：");
+            for chart in charts {
+                eprintln!("  {}", chart.display());
+            }
+            std::process::exit(1);
+        }
+    }
 }
 
 /// 解析 `WxH`（支持 `x`/`X`/`*`/`×` 分隔）。
@@ -143,7 +224,7 @@ const USAGE: &str = "\
 ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
 
 用法:
-    ch-phi-rust [谱面路径] [选项]
+    ch-phi-rust [谱面路径或目录] [选项]
 
 选项:
     --recorder [WxH]        视频导出（需要 ffmpeg.exe）；可选导出尺寸，默认 1440x1080
@@ -161,6 +242,9 @@ ch-phi-rust —— 用 wgpu 绘制谱面判定线并播放音乐
 
 路径:
     --chart/--music/--output/--ffmpeg 均可使用绝对路径或相对路径（相对当前工作目录）。
+    位置参数也可以给谱面目录：若目录内只有一个 Chart*.json 会自动使用。
+    未指定 --music 时，会在谱面目录内大小写不敏感地查找 music.*；
+    插画同理查找 illustration*（优先 IllustrationBlur）。
 
 示例:
     ch-phi-rust --recorder 1440x1080 --chart x.json --music x.wav --output out.mp4
@@ -362,7 +446,7 @@ fn main() {
     });
 
     // 路径参数同时支持绝对路径与相对路径；相对路径按当前工作目录补全。
-    let chart_path = resolve_path(&opts.chart.take().unwrap_or_else(|| CHART_PATH.to_owned()));
+    let chart_path = resolve_chart_input(resolve_path(&opts.chart.take().unwrap_or_else(|| CHART_PATH.to_owned())));
     let ffmpeg_arg = opts.ffmpeg.take().map(|p| {
         // 裸命令名（无目录分隔符，如 `ffmpeg`）交给 export 在 PATH 中解析；
         // 含路径的仍按当前工作目录补全为绝对路径。
@@ -428,11 +512,22 @@ fn main() {
         chart.block_area_list.len(),
     );
 
-    let music_path = resolve_path(&opts.music.take().unwrap_or_else(|| find_music(&chart_path)));
+    let (auto_music, auto_illustration) = find_chart_resources(&chart_path);
+    let music_path = resolve_path(&opts.music.take().unwrap_or_else(|| {
+        auto_music.unwrap_or_else(|| {
+            eprintln!("提示：谱面目录内未找到 Music.*，回退到默认音乐 {MUSIC_PATH}");
+            MUSIC_PATH.to_owned()
+        })
+    }));
     if !Path::new(&music_path).is_file() {
         eprintln!("找不到音乐文件：{music_path}（可用 --music 指定）");
         std::process::exit(1);
     }
+    println!(
+        "资源: music={} | illustration={}",
+        music_path,
+        auto_illustration.as_deref().unwrap_or("(none)")
+    );
 
     // ---- 窗口图标（内嵌 `assets/icon/icon.jpg`）----
     // 缩放到 256×256：Windows 任务栏/标题栏对超大尺寸图标支持不佳，会退回默认图标。
@@ -445,11 +540,7 @@ fn main() {
         winit::window::Icon::from_rgba(rgba.into_raw(), 256, 256).ok()
     };
 
-    let illustration = Path::new(&chart_path)
-        .parent()
-        .map(|dir| dir.join("IllustrationBlur.0.png"))
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned());
+    let illustration = auto_illustration;
 
     // ---- 视频导出模式 ----
     if opts.recorder {
