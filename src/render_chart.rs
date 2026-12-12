@@ -90,19 +90,19 @@ pub fn random_sfx_keys() -> Vec<&'static str> {
 pub fn beep_wav(kind: usize) -> Vec<u8> {
     const RATE: u32 = 44_100;
     let (freq, dur, vol) = match kind {
-        1 => (587.33_f32, 0.09_f32, 0.85_f32), // drag：D5
-        2 => (1174.66_f32, 0.07_f32, 0.80_f32), // flick：D6
-        _ => (880.0_f32, 0.08_f32, 0.90_f32),  // tap：A5
+        1 => (587.33_f32, 0.09_f32, 0.90_f32), // drag：D5
+        2 => (1174.66_f32, 0.07_f32, 0.85_f32), // flick：D6
+        _ => (880.0_f32, 0.08_f32, 0.95_f32),  // tap：A5
     };
     let n = (RATE as f32 * dur) as usize;
     let mut pcm = Vec::with_capacity(n * 4);
     for i in 0..n {
         let t = i as f32 / RATE as f32;
         let phase = std::f32::consts::TAU * freq * t;
+        // 3ms 淡入 + 末 20ms 淡出，中间保持满幅（梯形包络），比整体衰减更响且不增加峰值。
         let attack = (t / 0.003).min(1.0);
-        let tail = (1.0 - t / dur).clamp(0.0, 1.0);
-        // 线性衰减（比平方衰减保留更多能量），配合较高音量让哔声更响。
-        let env = attack * tail;
+        let release = ((dur - t) / 0.02).clamp(0.0, 1.0);
+        let env = attack.min(release);
         let s = (phase.sin() * env * vol * i16::MAX as f32) as i16;
         let bytes = s.to_le_bytes();
         // 双声道（左右相同），与内嵌打击音效格式保持一致。
@@ -891,7 +891,8 @@ impl ChartRuntime {
                 let _ = v[i].play(PlaySfxParams::default());
             }
         } else if let Some(SfxSet::Default(arr)) = self.sfx.as_mut() {
-            let _ = arr[default_idx.min(arr.len() - 1)].play(PlaySfxParams::default());
+            // 默认哔声再放大一档，避免被音乐盖住。
+            let _ = arr[default_idx.min(arr.len() - 1)].play(PlaySfxParams { amplifier: 2.0 });
         }
     }
 
