@@ -484,10 +484,18 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
     for (line_index, line) in chart.judge_line_list.iter().enumerate() {
         // 谱面时间（秒）换算到该判定线的时间单位 T（每线只算一次）
         let time_t = chart_time * line.bpm * T_PER_SECOND;
-        let (center, angle) = line_pose(chart, line, time_t, w, h);
+        // 时间单调前进时复用上次索引；首帧或时间回退（音频抖动/跳转）时重新二分。
+        let cache = &mut runtime.line_cache[line_index];
+        let reset = !cache.init || time_t < cache.time;
+        if reset {
+            cache.init = true;
+        }
+        cache.time = time_t;
+
+        let (center, angle) = line_pose(chart, line, time_t, w, h, cache, reset);
 
         // 透明度
-        let alpha = match locate(&line.judge_line_disappear_events, time_t) {
+        let alpha = match locate_cached(&line.judge_line_disappear_events, time_t, &mut cache.alpha, reset) {
             Some((e, f)) => lerp(e.start, e.end, f),
             None => 1.0,
         }
@@ -507,16 +515,37 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
 
         // 音符：平移到判定线中心、旋转到判定线角度后，按线局部坐标绘制。
         if !line.notes_above.is_empty() || !line.notes_below.is_empty() {
-            let line_fp = runtime.line_fp[line_index].fp(time_t);
+            let fp_sampler = &runtime.line_fp[line_index];
+            let speed_idx = if reset {
+                fp_sampler.speed_index(time_t)
+            } else {
+                let mut i = cache.speed;
+                while i < fp_sampler.speed_events.len() && fp_sampler.speed_events[i].start_time <= time_t {
+                    i += 1;
+                }
+                i
+            };
+            cache.speed = speed_idx;
+            let line_fp = fp_sampler.fp_at(time_t, speed_idx);
+            let sorted = runtime.notes_sorted[line_index];
+            let holds = &runtime.hold_indices[line_index];
             renderer.save();
             renderer.translate(center[0], center[1]);
             renderer.rotate(angle);
             for (side_idx, (side, notes)) in [(1.0f32, &line.notes_above), (-1.0f32, &line.notes_below)].into_iter().enumerate() {
-                if runtime.notes_sorted[line_index][side_idx] {
+                if sorted[side_idx] {
                     // 二分出第一个 time > time_t；之前的非 Hold 必被 `draw_note` 剔除，
                     // 只需补画其中的 Hold（可能仍在持续/未被线越过）。
-                    let idx = notes.partition_point(|n| n.time <= time_t);
-                    for &hold_idx in &runtime.hold_indices[line_index][side_idx] {
+                    let mut idx = cache.notes[side_idx];
+                    if reset {
+                        idx = notes.partition_point(|n| n.time <= time_t);
+                    } else {
+                        while idx < notes.len() && notes[idx].time <= time_t {
+                            idx += 1;
+                        }
+                    }
+                    cache.notes[side_idx] = idx;
+                    for &hold_idx in &holds[side_idx] {
                         if hold_idx >= idx {
                             break;
                         }
@@ -548,8 +577,8 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
 }
 
 /// 判定线在给定时刻的世界位姿：中心（用户坐标，像素）与逆时针角度（度）。
-fn line_pose(chart: &Chart, line: &JudgeLine, time_t: f32, w: f32, h: f32) -> ([f32; 2], f32) {
-    let pos = match locate(&line.judge_line_move_events, time_t) {
+fn line_pose(chart: &Chart, line: &JudgeLine, time_t: f32, w: f32, h: f32, cache: &mut LineCache, reset: bool) -> ([f32; 2], f32) {
+    let pos = match locate_cached(&line.judge_line_move_events, time_t, &mut cache.mv, reset) {
         Some((e, f)) => unpack_move(chart.format_version, e, f),
         None => {
             if chart.format_version == 1 || chart.format_version == 3 {
@@ -559,7 +588,7 @@ fn line_pose(chart: &Chart, line: &JudgeLine, time_t: f32, w: f32, h: f32) -> ([
             }
         }
     };
-    let angle = match locate(&line.judge_line_rotate_events, time_t) {
+    let angle = match locate_cached(&line.judge_line_rotate_events, time_t, &mut cache.rot, reset) {
         Some((e, f)) => lerp(e.start, e.end, f),
         None => 0.0,
     };
@@ -655,6 +684,25 @@ pub struct ChartRuntime {
     notes_sorted: Vec<[bool; 2]>,
     /// 各判定线 `[上, 下]` 的 Hold 音符下标（随 `time` 升序），用于补画已过 Hold。
     hold_indices: Vec<[Vec<usize>; 2]>,
+    /// 各判定线的查找游标：时间单调前进时在旧索引上步进，回退时重新二分。
+    line_cache: Vec<LineCache>,
+}
+
+/// 单条判定线的查找缓存（时间单位与 `time_t` 一致）。
+#[derive(Clone, Copy)]
+struct LineCache {
+    /// 是否已建立过索引；首帧或时间回退后置 false，强制二分。
+    init: bool,
+    /// 上一次查询的谱面时间（该线的单位 T）。
+    time: f32,
+    /// move / rotate / disappear 事件中 `start <= last_time` 的数量。
+    mv: usize,
+    rot: usize,
+    alpha: usize,
+    /// speed 事件中 `start <= last_time` 的数量。
+    speed: usize,
+    /// `[上, 下]` 音符中 `time <= last_time` 的数量。
+    notes: [usize; 2],
 }
 
 impl ChartRuntime {
@@ -748,6 +796,7 @@ impl ChartRuntime {
             line_fp,
             notes_sorted,
             hold_indices,
+            line_cache: vec![LineCache { init: false, time: f32::NEG_INFINITY, mv: 0, rot: 0, alpha: 0, speed: 0, notes: [0, 0] }; chart.judge_line_list.len()],
         }
     }
 
@@ -813,7 +862,9 @@ impl ChartRuntime {
     /// 在 `line` 上 `position_x = x`（按 `mirror` 镜像）处、按 `now` 时刻的判定线位姿生成打击特效。
     fn spawn_hit(&mut self, chart: &Chart, line_index: usize, x: f32, mirror: f32, now: f32, w: f32, h: f32) {
         let line = &chart.judge_line_list[line_index];
-        let (center, angle) = line_pose(chart, line, now * line.bpm * T_PER_SECOND, w, h);
+        // 打击特效生成频率远低于逐帧绘制，直接用一次二分，不与主循环的游标缓存共享。
+        let mut cache = LineCache { init: false, time: f32::NEG_INFINITY, mv: 0, rot: 0, alpha: 0, speed: 0, notes: [0, 0] };
+        let (center, angle) = line_pose(chart, line, now * line.bpm * T_PER_SECOND, w, h, &mut cache, true);
         let px = mirror * x * NOTE_X_UNIT * w;
         let rad = angle.to_radians();
         let tau = std::f32::consts::TAU;
@@ -1201,16 +1252,29 @@ fn unpack_move(format_version: i32, e: &MoveEvent, f: f32) -> [f32; 2] {
     }
 }
 
-/// 二分定位 `time_t`（单位 T）所在的事件，并返回其插值系数。
+/// 定位 `time_t`（单位 T）所在的事件，并返回其插值系数。
+///
+/// `idx` 是该事件表中 `startTime <= 上次时间` 的元素数量：时间单调前进时只需向后步进，
+/// 避免每帧二分；`reset`（首帧或时间回退）时才重新二分。语义与二分版完全一致。
 ///
 /// 分母用**下一事件**的 `startTime`（`docs.lchzh.net/learning/phigros/calc`：
 /// `SJ(t)=sk+(t−tk)(ek−sk)/(tk+1−tk)`）。官谱事件连续时与 `endTime` 等价。
-fn locate<T: TimeEvent>(events: &[T], time_t: f32) -> Option<(&T, f32)> {
+fn locate_cached<'a, T: TimeEvent>(events: &'a [T], time_t: f32, idx: &mut usize, reset: bool) -> Option<(&'a T, f32)> {
     if events.is_empty() {
+        *idx = 0;
         return None;
     }
-    let idx = events.partition_point(|e| e.start_time() <= time_t);
-    let i = if idx == 0 { 0 } else { idx - 1 };
+    let i = if reset {
+        events.partition_point(|e| e.start_time() <= time_t)
+    } else {
+        let mut i = *idx;
+        while i < events.len() && events[i].start_time() <= time_t {
+            i += 1;
+        }
+        i
+    };
+    *idx = i;
+    let i = i.saturating_sub(1);
     let e = &events[i];
     let s = e.start_time();
     let en = if i + 1 < events.len() {
@@ -1284,13 +1348,18 @@ impl LineFloorPosition {
     /// 传入时刻 `s`（单位 T，与 [`SpeedEvent::start_time`] 一致），返回判定线在该时刻的
     /// `floorPosition`（单位 Y）。`s` 早于首个事件时返回其初始值（规范谱面下为 `0`）。
     pub fn fp(&self, s: f32) -> f32 {
-        if self.speed_events.is_empty() {
-            return 0.0;
-        }
-        // 最后一个 `start_time <= s` 的事件；`s` 早于首事件时 `idx == 0`。
-        let idx = self.speed_events.partition_point(|e| e.start_time <= s);
-        if idx == 0 {
-            return self.start_floor[0];
+        self.fp_at(s, self.speed_index(s))
+    }
+
+    /// `speed_events` 中 `start_time <= s` 的数量（二分）。
+    fn speed_index(&self, s: f32) -> usize {
+        self.speed_events.partition_point(|e| e.start_time <= s)
+    }
+
+    /// 已知 `idx = speed_index(s)` 时直接取值，避免重复二分。
+    fn fp_at(&self, s: f32, idx: usize) -> f32 {
+        if self.speed_events.is_empty() || idx == 0 {
+            return self.start_floor.first().copied().unwrap_or(0.0);
         }
         let k = idx - 1;
         let event = &self.speed_events[k];

@@ -152,17 +152,9 @@ fn find_current<T>(events: &[T], now: f32, time: impl Fn(&T) -> f32) -> i32 {
     if events.is_empty() {
         return -1;
     }
-    let mut i: i32 = -1;
-    loop {
-        let t = time(&events[(i + 1) as usize]);
-        if t > now {
-            return i;
-        }
-        i += 1;
-        if (i as usize) + 1 >= events.len() {
-            return i;
-        }
-    }
+    // 等价于原来的线性扫描：最后一个 `time <= now` 的事件；全部满足时取末事件（Count-1）。
+    // 事件按时间升序，用二分把每块每帧 O(事件数) 降到 O(log 事件数)。
+    events.partition_point(|e| time(e) <= now) as i32 - 1
 }
 
 /// `CalculateEasedProgress(cur, next, ...)` 的裸除法 `(now - cur) / (next - cur)`。
