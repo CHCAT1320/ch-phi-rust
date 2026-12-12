@@ -767,9 +767,9 @@ fn decode_audio(key: &str) -> Clip {
 fn generate_sfx_wav(events: &[(f32, usize)], music_len: f32, mode: render_chart::SfxMode) -> std::io::Result<PathBuf> {
     let clips: Vec<Clip> = match mode {
         render_chart::SfxMode::Default => vec![
-            decode_wav(crate::embedded::expect("audio/tap.wav")),
-            decode_wav(crate::embedded::expect("audio/drag.wav")),
-            decode_wav(crate::embedded::expect("audio/flick.wav")),
+            decode_wav(&render_chart::beep_wav(0)),
+            decode_wav(&render_chart::beep_wav(1)),
+            decode_wav(&render_chart::beep_wav(2)),
         ],
         render_chart::SfxMode::Random => {
             let keys = render_chart::random_sfx_keys();

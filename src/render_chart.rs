@@ -83,6 +83,55 @@ pub fn random_sfx_keys() -> Vec<&'static str> {
     v
 }
 
+/// 默认打击音效（tap / drag / flick）改为三种哔声，运行时合成 16-bit PCM WAV。
+///
+/// `kind`：0 = tap（A5）、1 = drag（D5）、2 = flick（D6）。三种音高/时长略有区别，
+/// 便于区分音符类型；带淡入淡出，避免爆音。
+pub fn beep_wav(kind: usize) -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    let (freq, dur, vol) = match kind {
+        1 => (587.33_f32, 0.09_f32, 0.45_f32),  // drag：D5
+        2 => (1174.66_f32, 0.07_f32, 0.40_f32), // flick：D6
+        _ => (880.0_f32, 0.08_f32, 0.45_f32),   // tap：A5
+    };
+    let n = (RATE as f32 * dur) as usize;
+    let mut pcm = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let t = i as f32 / RATE as f32;
+        let phase = std::f32::consts::TAU * freq * t;
+        let attack = (t / 0.003).min(1.0);
+        let tail = (1.0 - t / dur).clamp(0.0, 1.0);
+        let env = attack * tail * tail;
+        let s = (phase.sin() * env * vol * i16::MAX as f32) as i16;
+        let bytes = s.to_le_bytes();
+        // 双声道（左右相同），与内嵌打击音效格式保持一致。
+        pcm.extend_from_slice(&bytes);
+        pcm.extend_from_slice(&bytes);
+    }
+    wav_pcm16_stereo(&pcm, RATE)
+}
+
+/// 把 16-bit 立体声 PCM 数据封装成标准 WAV。
+fn wav_pcm16_stereo(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 4).to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
 /// 判定线事件共有的时间字段（单位 T）。
 trait TimeEvent {
     fn start_time(&self) -> f32;

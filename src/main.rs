@@ -604,16 +604,19 @@ fn main() {
     music.play().expect("播放音乐失败");
 
     // ---- 打击音效（内嵌资源）----
-    fn load_sfx(audio: &mut AudioManager, key: &str) -> Sfx {
-        let data = crate::embedded::expect(key).to_vec();
-        let clip = AudioClip::new(data).unwrap_or_else(|e| panic!("解码打击音效 {key} 失败: {e}"));
+    fn load_sfx_bytes(audio: &mut AudioManager, data: Vec<u8>, name: &str) -> Sfx {
+        let clip = AudioClip::new(data).unwrap_or_else(|e| panic!("解码打击音效 {name} 失败: {e}"));
         audio.create_sfx(clip, None).expect("创建打击音效失败")
     }
+    fn load_sfx(audio: &mut AudioManager, key: &str) -> Sfx {
+        load_sfx_bytes(audio, crate::embedded::expect(key).to_vec(), key)
+    }
+    // 默认打击音效改为三种哔声（tap / drag / flick 音高不同），运行时合成。
     let default_sfx = |audio: &mut AudioManager| {
         render_chart::SfxSet::Default([
-            load_sfx(audio, "audio/tap.wav"),
-            load_sfx(audio, "audio/drag.wav"),
-            load_sfx(audio, "audio/flick.wav"),
+            load_sfx_bytes(audio, render_chart::beep_wav(0), "tap beep"),
+            load_sfx_bytes(audio, render_chart::beep_wav(1), "drag beep"),
+            load_sfx_bytes(audio, render_chart::beep_wav(2), "flick beep"),
         ])
     };
     let sfx = if opts.random_sfx {
