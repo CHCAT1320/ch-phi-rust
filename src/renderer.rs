@@ -1470,6 +1470,18 @@ impl Renderer {
     }
 
     fn draw_text_impl(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4], top: bool) {
+        let half = (px * 0.045).max(0.5);
+        self.draw_text_strokes(text, x, baseline_y, px, color, top, half);
+    }
+
+    /// 带描边的文本：先画一圈更粗的 `outline` 色笔画，再画正文，用于压住黑色判定线/音符。
+    pub fn draw_text_outlined(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4], outline: [f32; 4], outline_width: f32) {
+        let half = (px * 0.045).max(0.5);
+        self.draw_text_strokes(text, x, baseline_y, px, outline, false, half + outline_width);
+        self.draw_text_strokes(text, x, baseline_y, px, color, false, half);
+    }
+
+    fn draw_text_strokes(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4], top: bool, half: f32) {
         // 文字用内置单线笔画字模绘制：每段笔画画成一个有宽度的线段四边形，
         // 端点各延长半个线宽使转角自然衔接，不使用任何字体文件。
         let Some(white) = self.ui_images.get("ui/white").copied() else { return };
@@ -1477,7 +1489,6 @@ impl Renderer {
         let (u0, v0, u1, v1) = (white.uv[0], white.uv[1], white.uv[2], white.uv[3]);
         let unit = px / 6.0;
         let advance = unit * 6.0;
-        let half = (px * 0.045).max(0.5);
         let mut pen = x;
         let mut quads = std::mem::take(&mut self.text_scratch);
         quads.clear();

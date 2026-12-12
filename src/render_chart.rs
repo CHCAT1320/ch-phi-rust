@@ -1071,21 +1071,22 @@ impl ChartRuntime {
         }
 
         // 连击：顶部居中，仅 combo > 2（数字 40px，文本 12px）。
+        // 用白色描边压住判定线/音符，避免黑字与黑线叠在一起看不清。
         if self.combo > 2 {
             let combo_px = 40.0 * s;
             let combo_s = self.combo.to_string();
             let cw = renderer.measure_text(&combo_s, combo_px);
-            renderer.draw_text(&combo_s, -cw / 2.0, h / 2.0 - 45.0 * s, combo_px, black);
+            renderer.draw_text_outlined(&combo_s, -cw / 2.0, h / 2.0 - 45.0 * s, combo_px, black, [1.0, 1.0, 1.0, 1.0], (2.0 * s).max(1.0));
             let cat_px = 12.0 * s;
             let tw = renderer.measure_text("CATPLAY", cat_px);
-            renderer.draw_text("CATPLAY", -tw / 2.0, h / 2.0 - 60.0 * s, cat_px, black);
+            renderer.draw_text_outlined("CATPLAY", -tw / 2.0, h / 2.0 - 60.0 * s, cat_px, black, [1.0, 1.0, 1.0, 1.0], (1.2 * s).max(0.8));
         }
 
         // 分数：右上角，24px（参考 CHCAT `getScoreText`）。
         let score_px = 24.0 * s;
         let score_text = score_to_text(self.score);
         let sw = renderer.measure_text(&score_text, score_px);
-        renderer.draw_text(&score_text, w / 2.0 - sw - 25.0 * s, h / 2.0 - 35.0 * s, score_px, black);
+        renderer.draw_text_outlined(&score_text, w / 2.0 - sw - 25.0 * s, h / 2.0 - 35.0 * s, score_px, black, [1.0, 1.0, 1.0, 1.0], (1.5 * s).max(1.0));
     }
 
     /// 水印：右下角，12px（项目名 + 版本号）。在 active 块**之上**绘制（`draw_text_top`），
