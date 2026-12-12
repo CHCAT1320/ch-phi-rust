@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use sasa::{PlaySfxParams, Sfx};
 
 use crate::chart_fv::{Chart, DisappearEvent, JudgeLine, MoveEvent, Note, RotateEvent, SpeedEvent};
-use crate::renderer::{NoteTexture, Renderer};
+use crate::renderer::Renderer;
 
 /// 判定线默认归一化位置（画面中心）。
 const DEFAULT_POS: [f32; 2] = [0.5, 0.5];
@@ -33,8 +33,8 @@ const NOTE_Y_UNIT: f32 = 0.6;
 /// 打击特效显示时长（秒）。
 const HIT_DURATION: f32 = 0.5;
 
-/// 打击特效尺寸（相对 `note_width`；参考实现为 `(256 / 1.7) / 100`）。
-const HIT_SIZE: f32 = (256.0 / 1.7) / 100.0;
+/// 主打击特效（空心矩形）基准边长（相对 `note_width`）。
+const HIT_SIZE: f32 = 0.95;
 
 /// 打击特效金色小方块（sparks）的飞散距离与边长（相对 `note_width`）。
 const SPARK_OFFSET: f32 = 120.0 / 100.0;
@@ -502,14 +502,14 @@ pub fn render(renderer: &mut Renderer, chart: &Chart, runtime: &mut ChartRuntime
         .clamp(0.0, 1.0);
 
         // 判定线本身按透明度绘制；音符不受判定线透明度影响（与原版一致）。
-        // 颜色 `#feffa9`（AP）。
+        // 简约画面版：白底，判定线用黑色。
         if alpha > 0.0 {
             renderer.draw_line(
                 center,
                 line_len,
                 angle,
                 LINE_WIDTH,
-                [254.0, 255.0, 169.0, alpha],
+                [0.0, 0.0, 0.0, alpha],
             );
         }
 
@@ -941,7 +941,7 @@ impl ChartRuntime {
 
     /// 绘制所有活动的打击特效，并移除已过期的。
     fn draw_hits(&mut self, renderer: &mut Renderer, chart_time: f32, note_width: f32) {
-        // 参考实现为 6×5 共 30 帧。
+        // 参考实现为 6×5 共 30 帧；贴图缺失时不绘制。
         let frames = renderer.hit_frame_count().min(30);
         if frames == 0 {
             self.hits.clear();
@@ -949,7 +949,8 @@ impl ChartRuntime {
         }
         let size = note_width * HIT_SIZE;
         let scale = note_width / 100.0;
-        let gold = [1.0, 236.0 / 255.0, 160.0 / 255.0];
+        // 金色（RGB 0..=255，`draw_line` 内部会归一化）。
+        let gold = [255.0, 236.0, 160.0];
         let mut i = 0;
         while i < self.hits.len() {
             let hit = self.hits[i];
@@ -959,8 +960,13 @@ impl ChartRuntime {
                 continue;
             }
             let k = (age / HIT_DURATION).clamp(0.0, 0.999);
-            let frame = ((k * frames as f32) as usize).min(frames - 1);
-            renderer.draw_hit(hit.center, size, frame, [1.0, 1.0, 1.0, 1.0]);
+            let alpha = 1.0 - ease_in_cubic(k);
+            let color = [gold[0], gold[1], gold[2], alpha];
+
+            // 简约画面版：主打击特效改为向外扩张的空心金色矩形，与粒子一起淡出。
+            let side = size * (0.6 + 0.4 * ease_out_cubic(k));
+            let t = (side * 0.03).max(1.5);
+            draw_hollow_rect(renderer, hit.center, side, side, t, color);
 
             // 金色小方块（sparks）：起点为 CHCAT `drawBlock` 的 `(hitX+256/4·size, hitY+256/3·size)`，
             // 相对特效中心约为 `(-10, -10)·size`（用户坐标 y 向上）。每个方块以**左上角**锚定
@@ -969,18 +975,17 @@ impl ChartRuntime {
             // 缓动严格对应 CHCAT：`easeFuncs[7]`=out cubic（偏移）、`easeFuncs[8]`=in cubic（透明度）、
             // `easeFuncs[11]`=io cubic（边长）。
             let off = ease_out_cubic(k) * SPARK_OFFSET * note_width;
-            let alpha = 1.0 - ease_in_cubic(k);
             let bs = SPARK_SIZE * note_width - ease_io_cubic(k);
             let ox = hit.center[0] - 10.0 * scale;
             let oy = hit.center[1] - 10.0 * scale;
             for ang in hit.block_r {
                 let px = ox + off * ang.cos();
                 let py = oy - off * ang.sin();
-                renderer.draw_spark(
-                    [px + bs * 0.5, py - bs * 0.5],
-                    bs,
-                    [gold[0], gold[1], gold[2], alpha],
-                );
+                if bs > 0.0 {
+                    // 简约画面版：粒子方块改为空心。
+                    let t = (bs * 0.12).max(1.0);
+                    draw_hollow_rect(renderer, [px + bs * 0.5, py - bs * 0.5], bs, bs, t, color);
+                }
             }
             i += 1;
         }
@@ -992,19 +997,21 @@ impl ChartRuntime {
         let (w, h) = (size[0], size[1]);
         // 参考画布为 720×540，按 contain 比例缩放，保证与实际画面比例一致。
         let s = (w / 720.0).min(h / 540.0);
-        let white = [1.0, 1.0, 1.0, 1.0];
+        // 简约画面版：白底，UI 与文字统一用黑色。
+        let black = [0.0, 0.0, 0.0, 1.0];
 
         // 暂停图标：左上角，20×20。
-        renderer.draw_ui_image("ui/pause.png", [-w / 2.0 + 30.0 * s, h / 2.0 - 30.0 * s], [20.0 * s, 20.0 * s]);
+        renderer.draw_ui_image_color("ui/pause.png", [-w / 2.0 + 30.0 * s, h / 2.0 - 30.0 * s], [20.0 * s, 20.0 * s], black);
 
         // 进度线：顶部细线，白点随进度从左到右（timerLine 图 960×5，绘制 1.5×）。
         if self.music_len > 0.0 {
             let p = (chart_time / self.music_len).clamp(0.0, 1.0);
             let (dw, dh) = (960.0 * 1.5 * s, 5.0 * 1.5 * s);
-            renderer.draw_ui_image(
+            renderer.draw_ui_image_color(
                 "ui/timerLine.png",
                 [-w / 2.0 + p * w - dw / 2.0, h / 2.0 - dh / 2.0],
                 [dw, dh],
+                black,
             );
         }
 
@@ -1013,17 +1020,17 @@ impl ChartRuntime {
             let combo_px = 40.0 * s;
             let combo_s = self.combo.to_string();
             let cw = renderer.measure_text(&combo_s, combo_px);
-            renderer.draw_text(&combo_s, -cw / 2.0, h / 2.0 - 45.0 * s, combo_px, white);
+            renderer.draw_text(&combo_s, -cw / 2.0, h / 2.0 - 45.0 * s, combo_px, black);
             let cat_px = 12.0 * s;
             let tw = renderer.measure_text("CATPLAY", cat_px);
-            renderer.draw_text("CATPLAY", -tw / 2.0, h / 2.0 - 60.0 * s, cat_px, white);
+            renderer.draw_text("CATPLAY", -tw / 2.0, h / 2.0 - 60.0 * s, cat_px, black);
         }
 
         // 分数：右上角，24px（参考 CHCAT `getScoreText`）。
         let score_px = 24.0 * s;
         let score_text = score_to_text(self.score);
         let sw = renderer.measure_text(&score_text, score_px);
-        renderer.draw_text(&score_text, w / 2.0 - sw - 25.0 * s, h / 2.0 - 35.0 * s, score_px, white);
+        renderer.draw_text(&score_text, w / 2.0 - sw - 25.0 * s, h / 2.0 - 35.0 * s, score_px, black);
     }
 
     /// 水印：右下角，12px（项目名 + 版本号）。在 active 块**之上**绘制（`draw_text_top`），
@@ -1032,11 +1039,12 @@ impl ChartRuntime {
         let size = renderer.render_size();
         let (w, h) = (size[0], size[1]);
         let s = (w / 720.0).min(h / 540.0);
-        let white = [1.0, 1.0, 1.0, 1.0];
+        // 简约画面版：白底，水印用黑色。
+        let black = [0.0, 0.0, 0.0, 1.0];
         let watermark = concat!(env!("CARGO_PKG_NAME"), " v", env!("CARGO_PKG_VERSION"), " all code by CHCAT1320");
         let wm_px = 12.0 * s;
         let key = [w.to_bits(), h.to_bits(), wm_px.to_bits()];
-        renderer.draw_text_top_cached(key, watermark, w / 2.0 - 10.0 * s, -h / 2.0 + 5.0 * s, wm_px, white);
+        renderer.draw_text_top_cached(key, watermark, w / 2.0 - 10.0 * s, -h / 2.0 + 5.0 * s, wm_px, black);
     }
 }
 
@@ -1121,12 +1129,10 @@ fn draw_note(
     note_width: f32,
     highlight: bool,
 ) {
-    let normal = match note.note_type {
-        1 => NoteTexture::Tap,
-        2 => NoteTexture::Drag,
-        4 => NoteTexture::Flick,
-        _ => return, // Hold（3）等暂不绘制
-    };
+    // 仅处理 tap / drag / flick；Hold（3）由 `draw_hold` 单独绘制。
+    if !matches!(note.note_type, 1 | 2 | 4) {
+        return;
+    }
     // 已过判定时刻（含 Hold 尾部）→ 不再显示
     if time_t >= note.time + note.hold_time {
         return;
@@ -1143,21 +1149,11 @@ fn draw_note(
 
     // docs 非 Hold 音符：Y = η·(pN − PJ(t))，η = note.speed
     let y = side * note.speed * current * NOTE_Y_UNIT * h;
-
-    // 同一时刻有多个音符 → 用 HL 高亮贴图
-    let texture = if highlight {
-        match normal {
-            NoteTexture::Tap => NoteTexture::TapHl,
-            NoteTexture::Drag => NoteTexture::DragHl,
-            NoteTexture::Flick => NoteTexture::FlickHl,
-            hl => hl,
-        }
-    } else {
-        normal
-    };
-
     let x = note.position_x * NOTE_X_UNIT * w;
-    renderer.draw_note([x, y], note_width, 0.0, texture, [1.0, 1.0, 1.0, 1.0]);
+
+    // 简约画面版：tap / drag / flick 画成横线，按种类使用不同颜色；高亮时略加粗。
+    let thickness = note_line_width(note_width, highlight);
+    renderer.draw_line([x, y], note_width, 0.0, thickness, note_color(note.note_type));
 }
 
 /// 绘制 Hold（type 3）：头/尾贴图 + 长度随剩余时间变化的主体四边形。
@@ -1204,33 +1200,53 @@ fn draw_hold(
 
     let flip = side < 0.0;
     let x = note.position_x * NOTE_X_UNIT * w * if flip { -1.0 } else { 1.0 };
-    let color = [1.0, 1.0, 1.0, 1.0];
 
-    // 下侧 hold 相当于参考实现的 180° 旋转：x 已镜像，这里再对贴图上下翻转。
-    let vflip = if flip { -1.0 } else { 1.0 };
+    // 简约画面版：Hold 用空心矩形表示，高度随头尾位置变化。
+    let thickness = note_line_width(note_width, highlight);
+    let top = head_y.max(tail_y);
+    let bottom = head_y.min(tail_y);
+    let cy = (top + bottom) * 0.5;
+    let len = top - bottom;
+    draw_hollow_rect(renderer, [x, cy], note_width, len, thickness, note_color(note.note_type));
+}
 
-    let body_tex = if highlight { NoteTexture::HoldBodyHl } else { NoteTexture::HoldBody };
-    // 以主体「蓝色主色」宽度为目标，头/尾按自身「非透明」宽度比例缩放，
-    // 使头/尾整条的宽度与主体蓝色部分对齐（HL 的黄色辉光不计入主体宽度）。
-    let body_target = renderer.note_blue_width(body_tex).max(0.01);
-    let head_tex = if highlight { NoteTexture::HoldHeadHl } else { NoteTexture::HoldHead };
-    let head_w = note_width * body_target / renderer.note_alpha_width(head_tex).max(0.01);
-
-    // 头：外边缘对齐头部位置，整条落在主体内侧（对应参考实现的左上角锚点）
-    if time_t < note.time {
-        let head_h = note_width * renderer.note_aspect(head_tex);
-        renderer.draw_note_sized([x, head_y - side * head_h * 0.5], head_w, vflip * head_h, 0.0, head_tex, color, [0.0, 1.0]);
+/// 画一个无接缝的空心矩形：上下边贯通整个宽度，左右边夹在两者之间，
+/// 四条边正好拼成画框（既无缺口也不重叠，避免转角处出现断裂感）。
+fn draw_hollow_rect(
+    renderer: &mut Renderer,
+    center: [f32; 2],
+    width: f32,
+    height: f32,
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let t = thickness;
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    renderer.draw_line([center[0], center[1] + hh - t * 0.5], width, 0.0, t, color);
+    renderer.draw_line([center[0], center[1] - hh + t * 0.5], width, 0.0, t, color);
+    let vlen = height - 2.0 * t;
+    if vlen > 0.0 {
+        renderer.draw_line([center[0] - hw + t * 0.5, center[1]], vlen, 90.0, t, color);
+        renderer.draw_line([center[0] + hw - t * 0.5, center[1]], vlen, 90.0, t, color);
     }
-    // 尾：内边缘对齐尾部位置，整条落在主体外侧。
-    // 尾贴图与普通 hold 共用，HL 时其辉光占比与普通不同，故 HL 单独取与头同宽。
-    let end_tex = NoteTexture::HoldEnd;
-    let end_w = if highlight { head_w } else { note_width * body_target / renderer.note_alpha_width(end_tex).max(0.01) };
-    let end_h = note_width * renderer.note_aspect(end_tex);
-    renderer.draw_note_sized([x, tail_y + side * end_h * 0.5], end_w, vflip * end_h, 0.0, end_tex, color, [0.0, 1.0]);
-    // 主体（最后绘制，盖在头尾之上）。高度随上/下方取号。
-    let len = (tail_y - head_y).abs();
-    if len > 0.0 {
-        renderer.draw_note_sized([x, (head_y + tail_y) * 0.5], note_width, vflip * len, 0.0, body_tex, color, [0.0, 1.0]);
+}
+
+/// 简约画面版的音符线宽（比完整贴图更细）；高亮时略加粗。
+fn note_line_width(note_width: f32, highlight: bool) -> f32 {
+    let base = (note_width * 0.04).max(2.0);
+    base * if highlight { 1.33 } else { 1.0 }
+}
+
+/// 简约画面版的音符颜色（tap / drag / flick / hold 各不相同）。
+/// 注意 [`Renderer::draw_line`] 的 RGB 取 `0..=255`，alpha 取 `0..=1`。
+fn note_color(note_type: i32) -> [f32; 4] {
+    match note_type {
+        1 => [51.0, 153.0, 255.0, 1.0],  // tap：蓝
+        2 => [255.0, 179.0, 26.0, 1.0],  // drag：橙
+        4 => [255.0, 64.0, 64.0, 1.0],   // flick：红
+        3 => [51.0, 153.0, 255.0, 1.0],  // hold：与 tap 同色
+        _ => [0.0, 0.0, 0.0, 1.0],
     }
 }
 

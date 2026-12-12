@@ -167,6 +167,8 @@ impl NoteVertex {
 }
 
 /// 音符贴图种类（含高亮 HL 版本）。索引与 [`NOTE_TEXTURE_PATHS`] 一一对应。
+/// 简约画面版改用线条绘制音符，此贴图枚举保留给完整画面模式。
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum NoteTexture {
     /// Tap（普通）。
@@ -194,6 +196,7 @@ pub enum NoteTexture {
 }
 
 impl NoteTexture {
+    #[allow(dead_code)]
     fn index(self) -> usize {
         match self {
             NoteTexture::Tap => 0,
@@ -572,10 +575,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let avg = (a1 + a2) * 0.5;
     let disp = dir * (a1 - 0.5) + vec2<f32>(-dir.y, dir.x) * (a2 - 0.5);
     let spark = textureSample(spark_tex, spark_samp, disp * u.dis_params.y + in.uv * u.st_spark.xy).x;
-    let col = spark * u.dis_spark.rgb * avg * u.dis_spark.w + u.dis_fill.rgb * u.dis_fill.w;
+    let col = spark * u.dis_spark.rgb * avg * u.dis_spark.w;
     // 原版 DisabledBlock 写入 RG16（R8G8）遮罩，`SV_Target0.w = vs_COLOR0.w` 会被丢弃；
-    // 这里直接合成到 `scene_full`，alpha 写 1.0。
-    return vec4<f32>(comp * col, 1.0);
+    // 这里直接合成到 `scene_full`。
+    // 简约画面版：背景为白色，改用普通 alpha 混合输出半透明红色块；
+    // 若继续使用加法混合，会与白底相加后整体饱和成白色而完全看不见。
+    let alpha = clamp(comp * u.dis_fill.w, 0.0, 1.0);
+    return vec4<f32>(u.dis_fill.rgb + col, alpha);
 }}"
     )
 }
@@ -759,7 +765,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         let hi = 1.0 - (1.0 - hsv_rgb) * 2.0 * (1.0 - spark_term);
         let shifted = clamp(select(lo, hi, hsv_rgb >= vec3<f32>(0.5)), vec3<f32>(0.0), vec3<f32>(1.0));
         let fill_base = u.fill.rgb - avg * u.params.z;
-        let fill_mix = mix(fill_base, shifted, u.params.y);
+        // 简约画面版：背景为白色，若继续用场景色相（HSV）决定块体颜色，白色场景会把
+        // 块体混成白色（只剩红色描边）。这里直接用块自身的填充色，保证块体清晰可见。
+        let fill_mix = fill_base;
         rgb = fill_mix * comp + u.edge.rgb * edge_term + u.glow.rgb * glow_term;
         alpha = glow_term + comp * u.fill.w + edge_term;
     }}
@@ -913,8 +921,11 @@ pub struct Renderer {
 
     note_pipeline: wgpu::RenderPipeline,
     note_bind_groups: Vec<wgpu::BindGroup>,
+    #[allow(dead_code)]
     note_tex_size: [[f32; 2]; NOTE_TEXTURE_COUNT],
+    #[allow(dead_code)]
     note_tex_alpha: [f32; NOTE_TEXTURE_COUNT],
+    #[allow(dead_code)]
     note_tex_blue: [f32; NOTE_TEXTURE_COUNT],
     note_buffer: wgpu::Buffer,
     note_capacity: usize,
@@ -1204,7 +1215,8 @@ impl Renderer {
         let sprite_mrt_pipeline = build_block_mrt(&device, "sprite_mrt", &sprite_mrt_shader(), MASK_FORMAT, &create_sprite_bgl(&device), sprite_blend, [wgpu::ColorWrites::ALL, wgpu::ColorWrites::empty()], msaa);
         let subtract_mrt_pipeline = build_block_mrt(&device, "subtract_mrt", &subtract_mrt_shader(), MASK_FORMAT, &create_sprite_bgl(&device), wgpu::BlendState::REPLACE, [wgpu::ColorWrites::empty(), wgpu::ColorWrites::ALL], msaa);
         let subtract_pipeline_rg8 = build_fullscreen(&device, "subtract_blender_rg8", &subtract_blender_shader(), "fs_main", MASK2_FORMAT, &create_sprite_bgl(&device), wgpu::BlendState::REPLACE, true, all, msaa);
-        let disabled_pipeline = build_fullscreen(&device, "disabled", &disabled_shader(), "fs_main", config.format, &create_disabled_bgl(&device), wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add } }, false, all, msaa);
+        // 未激活块（DisabledBlock）：白底上改用普通 alpha 混合，避免加法混合与白色饱和后不可见。
+        let disabled_pipeline = build_fullscreen(&device, "disabled", &disabled_shader(), "fs_main", config.format, &create_disabled_bgl(&device), wgpu::BlendState::ALPHA_BLENDING, false, all, msaa);
         let ready_pipeline = build_fullscreen(&device, "ready", &ready_shader(), "fs_main", MASK2_FORMAT, &create_ready_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
         let active_pipeline = build_fullscreen(&device, "active", &active_shader(), "fs_main", config.format, &create_active_bgl(&device), wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, false, all, 1);
         let scene_pipeline = build_fullscreen(&device, "scene", &scene_shader(), "fs_main", config.format, &create_scene_bgl(&device), wgpu::BlendState::REPLACE, false, all, 1);
@@ -1263,8 +1275,9 @@ impl Renderer {
         let scene_bg = bg_scene(&device, &rt_scene_full.1, &rt_subtract.1, &rt_sampler);
         let copy_bg = bg_copy(&device, &rt_scene_full.1, &rt_sampler);
         let bg_bg = bg_copy(&device, &bg_view, &bg_sampler);
-        let overlay_tex_a = solid_texture(&device, &queue, [0, 0, 0, 128]); // alpha 0.5
-        let overlay_tex_b = solid_texture(&device, &queue, [0, 0, 0, 26]);  // alpha 0.1
+        // 简约画面版：背景固定为纯白（不透明度 1 的白色层覆盖插画），不再叠加黑色压暗。
+        let overlay_tex_a = solid_texture(&device, &queue, [255, 255, 255, 255]);
+        let overlay_tex_b = solid_texture(&device, &queue, [255, 255, 255, 0]);
         let overlay_bg_a = bg_copy(&device, &overlay_tex_a, &bg_sampler);
         let overlay_bg_b = bg_copy(&device, &overlay_tex_b, &bg_sampler);
 
@@ -1339,11 +1352,13 @@ impl Renderer {
     /// 绘制一个音符（tap/drag/flick）。`center`、`angle` 与当前用户坐标系一致，通常配合
     /// `translate` / `rotate` 放到判定线局部坐标里使用；`width` 为设计像素宽度，高度按
     /// `texture` 的贴图宽高比自动换算，`color` 的 alpha 用于整体淡入淡出。
+    #[allow(dead_code)]
     pub fn draw_note(&mut self, center: [f32; 2], width: f32, angle: f32, texture: NoteTexture, color: [f32; 4]) {
         self.draw_note_flip(center, width, angle, texture, color, false);
     }
 
     /// 同 [`Self::draw_note`]，但 `flip_v` 为真时上下翻转贴图（判定线下方的 Hold 使用）。
+    #[allow(dead_code)]
     pub fn draw_note_flip(&mut self, center: [f32; 2], width: f32, angle: f32, texture: NoteTexture, color: [f32; 4], flip_v: bool) {
         let tex = texture.index();
         let size = self.note_tex_size[tex];
@@ -1352,6 +1367,7 @@ impl Renderer {
     }
 
     /// 绘制指定宽高的音符四边形（Hold 主体用，高度随 Hold 长度变化）。`uv_x` 用于裁剪贴图左右留白。
+    #[allow(dead_code)]
     pub fn draw_note_sized(&mut self, center: [f32; 2], width: f32, height: f32, angle: f32, texture: NoteTexture, color: [f32; 4], uv_x: [f32; 2]) {
         self.note_sprites.push(NoteSprite { center, width, height, angle: angle.to_radians(), texture: texture.index(), color, uv_x, uv_y: [0.0, 1.0], transform: self.ctm, layer: 0 });
     }
@@ -1363,6 +1379,7 @@ impl Renderer {
 
     /// 绘制一帧打击特效（从 `hit/hit.png` 图集裁剪；正方形、轴对齐，不随判定线旋转）。
     /// `frame` 会被裁剪到有效范围；图集一行 [`HIT_ATLAS_COLS`] 帧、共 [`HIT_ATLAS_ROWS`] 行。
+    #[allow(dead_code)]
     pub fn draw_hit(&mut self, center: [f32; 2], size: f32, frame: usize, color: [f32; 4]) {
         if self.hit_frame_count == 0 { return; }
         let frame = frame.min(self.hit_frame_count - 1);
@@ -1374,6 +1391,7 @@ impl Renderer {
     }
 
     /// 绘制打击特效的金色小方块（轴对齐正方形，用顶点色染色）。
+    #[allow(dead_code)]
     pub fn draw_spark(&mut self, center: [f32; 2], size: f32, color: [f32; 4]) {
         let texture = NOTE_TEXTURE_COUNT + 1;
         self.note_sprites.push(NoteSprite { center, width: size, height: size, angle: 0.0, texture, color, uv_x: [0.0, 1.0], uv_y: [0.0, 1.0], transform: self.ctm, layer: 2 });
@@ -1493,12 +1511,8 @@ impl Renderer {
         self.text_scratch = quads;
     }
 
-    /// 绘制一张打包进文本图集的 UI 图片（在用户空间中按 `center`/`size` 居中）。
-    pub fn draw_ui_image(&mut self, key: &str, center: [f32; 2], size: [f32; 2]) {
-        self.draw_ui_image_color(key, center, size, [1.0, 1.0, 1.0, 1.0]);
-    }
-
-    /// 同 [`draw_ui_image`]，但用 `color` 着色（用于纯色矩形/进度条）。
+    /// 绘制一张打包进文本图集的 UI 图片（在用户空间中按 `center`/`size` 居中），
+    /// 用 `color` 着色（简约画面版用它把白色 UI 染成黑色）。
     pub fn draw_ui_image_color(&mut self, key: &str, center: [f32; 2], size: [f32; 2], color: [f32; 4]) {
         let Some(img) = self.ui_images.get(key).copied() else { return };
         let base = self.to_ndc();
@@ -1533,17 +1547,20 @@ impl Renderer {
     }
 
     /// 音符贴图的高宽比（`height / width`），用于按宽度推算高度。
+    #[allow(dead_code)]
     pub fn note_aspect(&self, texture: NoteTexture) -> f32 {
         let size = self.note_tex_size[texture.index()];
         size[1] / size[0]
     }
 
     /// 贴图非透明内容的横向范围占全宽比例。
+    #[allow(dead_code)]
     pub fn note_alpha_width(&self, texture: NoteTexture) -> f32 {
         self.note_tex_alpha[texture.index()]
     }
 
     /// 贴图蓝色主色内容的横向范围占全宽比例（无蓝色时退回 alpha 宽度）。
+    #[allow(dead_code)]
     pub fn note_blue_width(&self, texture: NoteTexture) -> f32 {
         self.note_tex_blue[texture.index()]
     }
