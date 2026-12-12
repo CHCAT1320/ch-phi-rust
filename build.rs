@@ -23,6 +23,10 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
         if rel == "charts" || rel.starts_with("charts/") {
             continue;
         }
+        // 文字已改为内置线段字模，不再内嵌字体文件。
+        if rel == "ui/Phigros.ttf" {
+            continue;
+        }
         if path.is_dir() {
             walk(&path, base, out);
         } else {

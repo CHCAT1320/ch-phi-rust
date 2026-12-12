@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
 
@@ -25,8 +24,6 @@ const BLOCK_UNIFORM_STRIDE: u64 = 512;
 
 /// 文本/UI 图集尺寸（RGBA8，字体字形与 UI 图片共用）。
 const TEXT_ATLAS_SIZE: u32 = 1024;
-/// 字体资源键（内嵌 `assets/ui/Phigros.ttf`）。
-const FONT_KEY: &str = "ui/Phigros.ttf";
 
 const BLOCK_MASK_KEY: &str = "block/Block.png";
 const BLOCK_DISPLACE_KEY: &str = "block/BlockNoise1.png";
@@ -781,21 +778,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
 // ---- 主结构 ----
 
-/// 一个已光栅化的字形（存于文本图集）。
-#[derive(Clone, Copy)]
-struct Glyph {
-    /// 图集 UV：`[u0, v0, u1, v1]`。
-    uv: [f32; 4],
-    /// 位图尺寸（像素）。
-    size: [f32; 2],
-    /// 相对笔位置的左偏移（`px_bounds.min.x`）。
-    left: f32,
-    /// 基线上方到字形顶部的距离（像素，正值）。
-    top: f32,
-    /// 水平前进量。
-    advance: f32,
-}
-
 /// 打包进文本图集的一张 UI 图片。
 #[derive(Clone, Copy)]
 struct UiImage {
@@ -934,17 +916,10 @@ pub struct Renderer {
     /// 打击特效帧数量（`assets/hit/img-*.png`）。
     hit_frame_count: usize,
 
-    /// 字体（内嵌 `assets/ui/Phigros.ttf`）。
-    font: FontRef<'static>,
-    /// 字形缓存：键 `(字符码点, 像素高度)`。
-    glyphs: HashMap<(u32, u32), Glyph>,
     /// 打包进文本图集的 UI 图片（键为资源键）。
     ui_images: HashMap<String, UiImage>,
-    /// 文本图集 CPU 数据（RGBA8）与打包游标。
+    /// 文本图集 CPU 数据（RGBA8）。
     atlas_data: Vec<u8>,
-    atlas_x: u32,
-    atlas_y: u32,
-    atlas_row_h: u32,
     atlas_dirty: bool,
     /// 文本图集纹理（首帧及其后有新字形时整张上传）。
     text_atlas_tex: wgpu::Texture,
@@ -1133,12 +1108,11 @@ impl Renderer {
         let note_pipeline = build_note_pipeline(&device, config.format, msaa, &note_bgl);
         let note_buffer = create_note_vertex_buffer(&device, INITIAL_NOTE_CAPACITY * PLAY_SLOTS);
 
-        // ---- 文本/UI 图集（字形与 UI 图片共用，绘制在最终合成之上）----
-        let font = FontRef::try_from_slice(crate::embedded::expect(FONT_KEY)).expect("解析字体失败");
+        // ---- 文本/UI 图集（UI 图片与纯白块；文字用内置线段字模，不需要字体文件）----
         let mut atlas_data = vec![0u8; (TEXT_ATLAS_SIZE as usize) * (TEXT_ATLAS_SIZE as usize) * 4];
         let mut atlas_cursor = (0u32, 0u32, 0u32);
         let mut ui_images: HashMap<String, UiImage> = HashMap::new();
-        for key in ["ui/pause.png", "ui/timerLine.png"] {
+        for key in ["ui/timerLine.png"] {
             let img = image::load_from_memory(crate::embedded::expect(key)).expect("解码 UI 图片失败").to_rgba8();
             let (iw, ih) = (img.width(), img.height());
             let (ax, ay) = atlas_pack(&mut atlas_cursor, iw + 2, ih + 2);
@@ -1300,7 +1274,7 @@ impl Renderer {
             lines: Vec::new(), vertices: Vec::new(), block_vertices: std::array::from_fn(|_| Vec::new()),
             note_draws: Vec::new(), note_order: Vec::new(), text_scratch: Vec::new(),
             note_pipeline, note_bind_groups, note_tex_size, note_tex_alpha, note_tex_blue, note_buffer, note_capacity: INITIAL_NOTE_CAPACITY, note_vertices: Vec::new(), note_sprites: Vec::new(), hit_frame_count,
-            font, glyphs: HashMap::new(), ui_images, atlas_data, atlas_x: atlas_cursor.0, atlas_y: atlas_cursor.1, atlas_row_h: atlas_cursor.2, atlas_dirty: true,
+            ui_images, atlas_data, atlas_dirty: true,
             text_atlas_tex, text_bg, text_pipeline, text_buffer, text_capacity: INITIAL_NOTE_CAPACITY, text_vertices: Vec::new(), top_text_buffer, top_text_capacity: INITIAL_NOTE_CAPACITY, top_text_vertices: Vec::new(), static_top_text: None,
             export_rt: None, export_buffers: std::array::from_fn(|_| None), export_padded_bytes_per_row: 0, export_size: [0, 0],
             stat_prepare_ms: 0.0, stat_encode_ms: 0.0, stat_copycmd_ms: 0.0, stat_finish_ms: 0.0, stat_submit_ms: 0.0,
@@ -1397,63 +1371,62 @@ impl Renderer {
         self.note_sprites.push(NoteSprite { center, width: size, height: size, angle: 0.0, texture, color, uv_x: [0.0, 1.0], uv_y: [0.0, 1.0], transform: self.ctm, layer: 2 });
     }
 
-    /// 在文本图集里分配一块区域。
-    fn atlas_alloc(&mut self, w: u32, h: u32) -> (u32, u32) {
-        let mut c = (self.atlas_x, self.atlas_y, self.atlas_row_h);
-        let p = atlas_pack(&mut c, w, h);
-        self.atlas_x = c.0; self.atlas_y = c.1; self.atlas_row_h = c.2;
-        p
-    }
-
-    /// 取得（必要时光栅化并打包）指定像素高度的字符字形。
-    fn glyph_for(&mut self, ch: char, px: u32) -> Glyph {
-        let key = (ch as u32, px);
-        if let Some(g) = self.glyphs.get(&key) { return *g; }
-        let scale = PxScale::from(px as f32);
-        let advance = self.font.as_scaled(scale).h_advance(self.font.glyph_id(ch));
-        let glyph = if let Some(outline) = self.font.outline_glyph(self.font.glyph_id(ch).with_scale_and_position(scale, ab_glyph::point(0.0, 0.0))) {
-            let b = outline.px_bounds();
-            let w = (b.width().ceil() as u32).max(1);
-            let h = (b.height().ceil() as u32).max(1);
-            let mut cov = vec![0u8; (w * h) as usize];
-            outline.draw(|x, y, c| {
-                if x < w && y < h { cov[(y * w + x) as usize] = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8; }
-            });
-            let (ax, ay) = self.atlas_alloc(w + 2, h + 2);
-            for yy in 0..h {
-                for xx in 0..w {
-                    let idx = (((ay + 1 + yy) * TEXT_ATLAS_SIZE + (ax + 1 + xx)) * 4) as usize;
-                    let c = cov[(yy * w + xx) as usize];
-                    self.atlas_data[idx] = 255;
-                    self.atlas_data[idx + 1] = 255;
-                    self.atlas_data[idx + 2] = 255;
-                    self.atlas_data[idx + 3] = c;
-                }
-            }
-            self.atlas_dirty = true;
-            Glyph {
-                uv: [
-                    (ax + 1) as f32 / TEXT_ATLAS_SIZE as f32,
-                    (ay + 1) as f32 / TEXT_ATLAS_SIZE as f32,
-                    (ax + 1 + w) as f32 / TEXT_ATLAS_SIZE as f32,
-                    (ay + 1 + h) as f32 / TEXT_ATLAS_SIZE as f32,
-                ],
-                size: [w as f32, h as f32],
-                left: b.min.x,
-                top: -b.min.y,
-                advance,
-            }
-        } else {
-            Glyph { uv: [0.0; 4], size: [0.0, 0.0], left: 0.0, top: 0.0, advance }
-        };
-        self.glyphs.insert(key, glyph);
-        glyph
-    }
-
-    /// 文本渲染宽度（像素）。
+    /// 文本渲染宽度（像素）：内置 5×7 字模，每个字符占 6 个单元（5 列 + 1 列间距）。
     pub fn measure_text(&self, text: &str, px: f32) -> f32 {
-        let scaled = self.font.as_scaled(PxScale::from(px));
-        text.chars().map(|c| scaled.h_advance(self.font.glyph_id(c))).sum()
+        let cell = (px / 7.0).max(0.5);
+        text.chars().count() as f32 * cell * 6.0
+    }
+
+    /// 内置 5×7 点阵字模（7 行，每行低 5 位，bit4 = 最左列），不依赖任何字体文件。
+    /// 小写字母按大写绘制；未收录字符（如中文）绘制为空白，仍占一个字符宽度。
+    fn glyph_rows(ch: char) -> [u8; 7] {
+        match ch.to_ascii_uppercase() {
+            '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+            '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+            '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+            '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+            '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+            '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+            '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+            '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+            'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+            'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+            'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+            'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+            'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+            'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+            'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+            'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+            '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+            '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+            ':' => [0b00000, 0b00110, 0b00110, 0b00000, 0b00110, 0b00110, 0b00000],
+            '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+            '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+            ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+            '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+            _ => [0; 7],
+        }
     }
 
     /// 以 `(x, baseline_y)` 为基线、`px` 为字号绘制文本（用户空间，y 向上）。
@@ -1485,27 +1458,44 @@ impl Renderer {
     }
 
     fn draw_text_impl(&mut self, text: &str, x: f32, baseline_y: f32, px: f32, color: [f32; 4], top: bool) {
+        // 文字用内置 5×7 点阵的横向线段绘制，不使用任何字体文件。
+        let Some(white) = self.ui_images.get("ui/white").copied() else { return };
         let base = self.to_ndc();
-        let pxu = px.round().max(1.0) as u32;
+        let (u0, v0, u1, v1) = (white.uv[0], white.uv[1], white.uv[2], white.uv[3]);
+        let cell = (px / 7.0).max(0.5);
+        let advance = cell * 6.0;
         let mut pen = x;
         let mut quads = std::mem::take(&mut self.text_scratch);
         quads.clear();
         for ch in text.chars() {
-            let g = self.glyph_for(ch, pxu);
-            if g.size[0] > 0.0 {
-                let left = pen + g.left;
-                let top_y = baseline_y + g.top;
-                let (w, h) = (g.size[0], g.size[1]);
-                let (u0, v0, u1, v1) = (g.uv[0], g.uv[1], g.uv[2], g.uv[3]);
-                let tl = base([left, top_y]);
-                let tr = base([left + w, top_y]);
-                let br = base([left + w, top_y - h]);
-                let bl = base([left, top_y - h]);
-                for (p, uv) in [(tl, [u0, v0]), (tr, [u1, v0]), (br, [u1, v1]), (tl, [u0, v0]), (br, [u1, v1]), (bl, [u0, v1])] {
-                    quads.push(NoteVertex { position: p, uv, color });
+            let rows = Self::glyph_rows(ch);
+            for (r, &bits) in rows.iter().enumerate() {
+                // 把每行连续的亮点合并成一条横向线段，减少顶点数。
+                let mut c = 0u32;
+                while c < 5 {
+                    let on = (bits >> (4 - c)) & 1 != 0;
+                    if !on {
+                        c += 1;
+                        continue;
+                    }
+                    let start = c;
+                    while c < 5 && (bits >> (4 - c)) & 1 != 0 {
+                        c += 1;
+                    }
+                    let x0 = pen + start as f32 * cell;
+                    let x1 = pen + c as f32 * cell;
+                    let y0 = baseline_y + (6.0 - r as f32) * cell;
+                    let y1 = y0 + cell;
+                    let tl = base([x0, y1]);
+                    let tr = base([x1, y1]);
+                    let br = base([x1, y0]);
+                    let bl = base([x0, y0]);
+                    for (p, uv) in [(tl, [u0, v0]), (tr, [u1, v0]), (br, [u1, v1]), (tl, [u0, v0]), (br, [u1, v1]), (bl, [u0, v1])] {
+                        quads.push(NoteVertex { position: p, uv, color });
+                    }
                 }
             }
-            pen += g.advance;
+            pen += advance;
         }
         if top { self.top_text_vertices.extend_from_slice(&quads); } else { self.text_vertices.extend_from_slice(&quads); }
         self.text_scratch = quads;

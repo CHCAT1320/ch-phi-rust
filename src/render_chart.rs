@@ -1050,8 +1050,13 @@ impl ChartRuntime {
         // 简约画面版：白底，UI 与文字统一用黑色。
         let black = [0.0, 0.0, 0.0, 1.0];
 
-        // 暂停图标：左上角，20×20。
-        renderer.draw_ui_image_color("ui/pause.png", [-w / 2.0 + 30.0 * s, h / 2.0 - 30.0 * s], [20.0 * s, 20.0 * s], black);
+        // 暂停图标：左上角，20×20。用两条黑色竖条绘制（不依赖图片资源）。
+        let pc = [-w / 2.0 + 30.0 * s, h / 2.0 - 30.0 * s];
+        let ph = 20.0 * s;
+        let bw = 5.0 * s;
+        let gap = 6.0 * s;
+        renderer.draw_rect([pc[0] - gap / 2.0 - bw / 2.0, pc[1]], [bw, ph], black);
+        renderer.draw_rect([pc[0] + gap / 2.0 + bw / 2.0, pc[1]], [bw, ph], black);
 
         // 进度线：顶部细线，白点随进度从左到右（timerLine 图 960×5，绘制 1.5×）。
         if self.music_len > 0.0 {

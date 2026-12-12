@@ -336,10 +336,10 @@ impl Recorder {
         let enc_fps = if elapsed > 0.0 { self.written as f32 / elapsed } else { 0.0 };
         let eta = if enc_fps > 0.0 { (self.total - self.written) as f32 / enc_fps } else { 0.0 };
         if !pipe_failed && (self.written % 8 == 0 || self.written >= self.total) {
-            let title = "ch-phi-rust 视频导出";
+            let title = "ch-phi-rust export";
             let lines = vec![
-                format!("{:>6}/{} 帧  {:.1}%", self.written, self.total, pct * 100.0),
-                format!("{:.1} fps  已用 {:.0}s  剩余 {:.0}s", enc_fps, elapsed, eta),
+                format!("{:>6}/{} frames  {:.1}%", self.written, self.total, pct * 100.0),
+                format!("{:.1} fps  elapsed {:.0}s  ETA {:.0}s", enc_fps, elapsed, eta),
                 format!("{}", self.out),
             ];
             let prof4 = Instant::now();
